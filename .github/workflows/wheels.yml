@@ -4,7 +4,6 @@ name: Wheels
 
 on:
   push:
-    branches: [pip-wheels]
     tags: ['*']
   pull_request:
     paths:
