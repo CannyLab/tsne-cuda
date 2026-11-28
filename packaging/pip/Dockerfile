@@ -21,12 +21,12 @@ ARG CUDA_ARCHS="75-real;80-real;86-real;89-real;90-real;100-real;120-real;120-vi
 ARG JOBS=20
 
 # CUDA 13.0 from NVIDIA's RHEL 8 repository: only the compiler and the
-# libraries tsne-cuda and FAISS link.
+# libraries tsne-cuda and FAISS use (FAISS needs cuRAND's headers only).
 RUN dnf config-manager --add-repo \
         https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo && \
     dnf install -y cuda-nvcc-13-0 cuda-cudart-devel-13-0 cuda-cccl-13-0 \
         cuda-profiler-api-13-0 libcublas-devel-13-0 libcufft-devel-13-0 \
-        libcusparse-devel-13-0 && \
+        libcurand-devel-13-0 libcusparse-devel-13-0 && \
     dnf clean all
 ENV PATH=/usr/local/cuda-13.0/bin:/opt/python/cp312-cp312/bin:${PATH} \
     CUDA_HOME=/usr/local/cuda-13.0
@@ -57,6 +57,7 @@ RUN git clone --depth 1 --branch "v${FAISS_VERSION}" \
         -DFAISS_ENABLE_CUVS=OFF \
         -DFAISS_ENABLE_PYTHON=OFF \
         -DFAISS_ENABLE_C_API=OFF \
+        -DFAISS_ENABLE_EXTRAS=OFF \
         -DFAISS_OPT_LEVEL=generic \
         -DBLA_VENDOR=OpenBLAS \
         -DBLA_STATIC=ON \

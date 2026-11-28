@@ -27,7 +27,7 @@ jobs:
           create-args: >-
             python=3.12 cmake ninja git pip setuptools wheel delvewheel
             cuda-version=13.0 cuda-nvcc_win-64 cuda-cudart-dev cuda-cudart-static
-            cuda-profiler-api libcublas-dev libcufft-dev libcusparse-dev
+            cuda-profiler-api libcublas-dev libcufft-dev libcurand-dev libcusparse-dev
             blas-devel=*=*openblas
           init-shell: cmd.exe
 
