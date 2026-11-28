@@ -28,8 +28,12 @@ jobs:
             python=3.12 cmake ninja git pip setuptools wheel delvewheel
             cuda-version=13.0 cuda-nvcc cuda-cudart-dev cuda-cudart-static
             cuda-profiler-api libcublas-dev libcufft-dev libcusparse-dev
-            libblas=*=*openblas liblapack=*=*openblas
+            blas-devel=*=*openblas
           init-shell: cmd.exe
+
+      # Activating the environment sets up MSVC: cuda-nvcc brings conda-forge's
+      # vs2019_win-64, which selects the v142 (14.29) toolset of the installed
+      # Visual Studio. Its DLLs work with any VC++ 2015-2022 runtime.
 
       # FAISS takes most of the build time, so keep it between runs.
       - name: Restore FAISS
@@ -42,9 +46,7 @@ jobs:
       - name: Build FAISS
         if: steps.faiss.outputs.cache-hit != 'true'
         shell: cmd /C CALL {0}
-        run: |
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
-          packaging\pip\build_faiss_windows.bat
+        run: packaging\pip\build_faiss_windows.bat
 
       - name: Save FAISS
         if: steps.faiss.outputs.cache-hit != 'true'
@@ -55,9 +57,7 @@ jobs:
 
       - name: Build the wheel
         shell: cmd /C CALL {0}
-        run: |
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
-          packaging\pip\build_windows.bat
+        run: packaging\pip\build_windows.bat
 
       # Install into a plain python.org Python with nothing from conda, and load
       # the library. The runner has no GPU, so this checks that every DLL is found.
