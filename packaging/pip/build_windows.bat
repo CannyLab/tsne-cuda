@@ -22,11 +22,15 @@ python -m pip wheel . --no-deps --no-build-isolation -w dist
 if errorlevel 1 exit /b 1
 popd
 
-:: delvewheel copies the DLLs the wheel needs (OpenBLAS, the OpenMP runtime)
-:: into it. The CUDA libraries come from NVIDIA's pip packages, so they stay out.
+:: delvewheel copies the DLLs the wheel needs (OpenBLAS, the C++ and OpenMP
+:: runtimes) into it. --analyze-existing makes it look at libtsnecuda.dll,
+:: which is not a Python extension. The CUDA libraries come from NVIDIA's pip
+:: packages, so they stay out.
 for %%w in (build-wheel\python\dist\tsnecuda-*.whl) do (
-    delvewheel show --add-path "%CONDA_PREFIX%\Library\bin" "%%w"
-    delvewheel repair --add-path "%CONDA_PREFIX%\Library\bin" ^
+    delvewheel show --analyze-existing --add-path "%CONDA_PREFIX%\Library\bin" ^
+        --no-dll "cublas64_13.dll;cublasLt64_13.dll;cufft64_12.dll;cusparse64_12.dll;nvJitLink_130_0.dll" ^
+        "%%w"
+    delvewheel repair --analyze-existing --add-path "%CONDA_PREFIX%\Library\bin" ^
         --no-dll "cublas64_13.dll;cublasLt64_13.dll;cufft64_12.dll;cusparse64_12.dll;nvJitLink_130_0.dll" ^
         -w wheelhouse "%%w"
     if errorlevel 1 exit /b 1
