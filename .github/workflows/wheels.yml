@@ -26,14 +26,14 @@ jobs:
           environment-name: build
           create-args: >-
             python=3.12 cmake ninja git pip setuptools wheel delvewheel
-            cuda-version=13.0 cuda-nvcc cuda-cudart-dev cuda-cudart-static
+            cuda-version=13.0 cuda-nvcc_win-64 cuda-cudart-dev cuda-cudart-static
             cuda-profiler-api libcublas-dev libcufft-dev libcusparse-dev
             blas-devel=*=*openblas
           init-shell: cmd.exe
 
-      # Activating the environment sets up MSVC: cuda-nvcc brings conda-forge's
-      # vs2019_win-64, which selects the v142 (14.29) toolset of the installed
-      # Visual Studio. Its DLLs work with any VC++ 2015-2022 runtime.
+      # cuda-nvcc_win-64 rather than cuda-nvcc, which would add conda-forge's
+      # vs2019_win-64: nvcc 13 ignores -std=c++20 with the VS 2019 toolset, and
+      # FAISS needs C++20. The steps below set up the VS 2022 toolset instead.
 
       # FAISS takes most of the build time, so keep it between runs.
       - name: Restore FAISS
@@ -46,7 +46,9 @@ jobs:
       - name: Build FAISS
         if: steps.faiss.outputs.cache-hit != 'true'
         shell: cmd /C CALL {0}
-        run: packaging\pip\build_faiss_windows.bat
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          packaging\pip\build_faiss_windows.bat
 
       - name: Save FAISS
         if: steps.faiss.outputs.cache-hit != 'true'
@@ -57,25 +59,47 @@ jobs:
 
       - name: Build the wheel
         shell: cmd /C CALL {0}
-        run: packaging\pip\build_windows.bat
-
-      # Install into a plain python.org Python with nothing from conda, and load
-      # the library. The runner has no GPU, so this checks that every DLL is found.
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Test the wheel
-        shell: pwsh
         run: |
-          python -m venv "$env:RUNNER_TEMP\venv"
-          $py = "$env:RUNNER_TEMP\venv\Scripts\python.exe"
-          $wheel = Get-ChildItem wheelhouse\tsnecuda-*.whl | Select-Object -First 1
-          & $py -m pip install $wheel.FullName
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & $py -c "import tsnecuda; from tsnecuda import TSNE; TSNE(); print('loaded', tsnecuda.__version__)"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          packaging\pip\build_windows.bat
 
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-windows
           path: wheelhouse/*.whl
+
+  # Install into plain python.org Pythons, with nothing from conda or a CUDA
+  # toolkit, and load the library. The runners have no GPU, so this checks
+  # that every DLL is found: the wheel's own and NVIDIA's from pip.
+  windows-test:
+    needs: windows
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        python: ['3.9', '3.12', '3.14']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: packaging/pip
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-windows
+          path: wheelhouse
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install and load
+        shell: pwsh
+        run: |
+          python -m venv "$env:RUNNER_TEMP\venv"
+          $py = "$env:RUNNER_TEMP\venv\Scripts\python.exe"
+          $wheel = Get-ChildItem wheelhouse\tsnecuda-*.whl | Select-Object -First 1
+          & $py -m pip install --disable-pip-version-check $wheel.FullName psutil
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $py -m pip check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Set-Location $env:RUNNER_TEMP
+          & $py "$env:GITHUB_WORKSPACE\packaging\pip\check_wheel.py"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
