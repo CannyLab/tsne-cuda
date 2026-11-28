@@ -1,8 +1,40 @@
+import os
+
 from setuptools import setup
 
 # Get version from version.txt
 with open('VERSION.txt', 'r') as vf:
     version = vf.read().strip()
+
+# Other builds need FAISS and the CUDA libraries installed separately, for
+# example from conda-forge.
+install_requires = ['numpy>=1.14.1']
+cmdclass = {}
+if os.environ.get('TSNECUDA_PIP_WHEEL') == '1':
+    # The pip wheel (built with -DTSNECUDA_PIP_WHEEL=ON) links FAISS, BLAS and
+    # the CUDA runtime into libtsnecuda, and takes cuBLAS, cuFFT and cuSPARSE
+    # for CUDA 13 from NVIDIA's pip packages.
+    install_requires += [
+        'nvidia-cublas>=13.0,<14',
+        'nvidia-cufft>=12.0,<13',
+        'nvidia-cusparse>=12.6,<13',
+    ]
+    try:
+        from setuptools.command.bdist_wheel import bdist_wheel
+    except ImportError:  # setuptools < 70.1
+        from wheel.bdist_wheel import bdist_wheel
+
+    class PlatformWheel(bdist_wheel):
+        # libtsnecuda is loaded with ctypes, not as a Python extension, so one
+        # wheel serves every Python 3 version: tag it py3-none-<platform>.
+        def finalize_options(self):
+            super().finalize_options()
+            self.root_is_pure = False
+
+        def get_tag(self):
+            return ('py3', 'none') + tuple(super().get_tag()[2:])
+
+    cmdclass['bdist_wheel'] = PlatformWheel
 
 setup(
     name='tsnecuda',
@@ -16,18 +48,13 @@ setup(
     license='LICENSE.txt',
     description='CUDA Implementation of T-SNE with Python bindings',
     long_description=open('README.txt').read(),
-    install_requires=[
-        'numpy>=1.14.1',
-        # NOTE: This package also requires FAISS, however we don't explicitly check for it on install.
-    ],
+    install_requires=install_requires,
+    cmdclass=cmdclass,
     classifiers=[
-        'Programming Language :: Python :: 3.6',
-        'Programming Language :: Python :: 3.7',
-        'Programming Language :: Python :: 3.8',
-        'Programming Language :: Python :: 3.9',
-        'Programming Language :: Python :: 3.10',
-        'Programming Language :: Python :: 3.11',
+        'Programming Language :: Python :: 3',
         'Operating System :: POSIX :: Linux',
+        'Operating System :: Microsoft :: Windows',
+        'Environment :: GPU :: NVIDIA CUDA :: 13',
         'Intended Audience :: Developers',
         'Intended Audience :: Science/Research',
         'Topic :: Scientific/Engineering :: Artificial Intelligence'

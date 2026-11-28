@@ -18,16 +18,35 @@ from collections import namedtuple
 
 
 _dll_directories = []
+_lib = None
+
+# The pip wheel takes cuBLAS, cuFFT and cuSPARSE from NVIDIA's pip packages
+# (nvidia-cublas, nvidia-cufft, nvidia-cusparse), which install the CUDA 13
+# libraries under site-packages/nvidia/cu13. Listed so that each library's
+# dependencies are loaded before it.
+_PIP_CUDA_LIBRARIES = ['libnvJitLink.so.13', 'libcublasLt.so.13', 'libcublas.so.13',
+                       'libcufft.so.12', 'libcusparse.so.12']
+
+
+def _pip_cuda_directories(*parts):
+    # The nvidia/cu13/<parts> directories in the sys.path entries.
+    directories = []
+    for entry in sys.path:
+        directory = os.path.join(entry or os.getcwd(), 'nvidia', 'cu13', *parts)
+        if os.path.isdir(directory) and directory not in directories:
+            directories.append(directory)
+    return directories
 
 
 def _add_dll_directories(package_dir):
     # Since Python 3.8, Windows does not search PATH for the DLLs that
     # libtsnecuda.dll depends on (FAISS, cuBLAS, cuFFT, ...). Add the places
-    # they are installed: this package, a conda environment's Library\bin, and
-    # a CUDA toolkit named by CUDA_PATH.
+    # they are installed: this package, a conda environment's Library\bin,
+    # NVIDIA's pip packages, and a CUDA toolkit named by CUDA_PATH.
     if os.name != 'nt' or not hasattr(os, 'add_dll_directory') or _dll_directories:
         return
     candidates = [package_dir, os.path.join(sys.prefix, 'Library', 'bin')]
+    candidates += _pip_cuda_directories('bin', 'x86_64')
     cuda_path = os.environ.get('CUDA_PATH')
     if cuda_path:
         candidates += [os.path.join(cuda_path, 'bin'),
@@ -35,6 +54,34 @@ def _add_dll_directories(package_dir):
     for directory in candidates:
         if os.path.isdir(directory):
             _dll_directories.append(os.add_dll_directory(directory))
+
+
+def _preload_pip_cuda_libraries():
+    # Load NVIDIA's CUDA libraries by path. Once loaded, they satisfy
+    # libtsnecuda.so's dependencies wherever pip installed them.
+    for directory in _pip_cuda_directories('lib'):
+        paths = [os.path.join(directory, name) for name in _PIP_CUDA_LIBRARIES]
+        if all(os.path.exists(path) for path in paths):
+            for path in paths:
+                ctypes.CDLL(path)
+            return True
+    return False
+
+
+def _load_library(package_dir):
+    global _lib
+    if _lib is None:
+        _add_dll_directories(package_dir)
+        try:
+            _lib = N.ctypeslib.load_library('libtsnecuda', package_dir)
+        except OSError:
+            # The wheel's libtsnecuda.so finds NVIDIA's libraries when pip
+            # installed them in the same site-packages. If they are elsewhere,
+            # for example in the user site-packages, load them first and retry.
+            if os.name == 'nt' or not _preload_pip_cuda_libraries():
+                raise
+            _lib = N.ctypeslib.load_library('libtsnecuda', package_dir)
+    return _lib
 
 
 def ord_string(s):
@@ -157,9 +204,7 @@ class TSNE(object):
 
         # Build the hooks for the BH T-SNE library
         self._path = os.path.dirname(__file__)
-        _add_dll_directories(self._path)
-        self._lib = N.ctypeslib.load_library(
-            'libtsnecuda', self._path)  # Load the ctypes library
+        self._lib = _load_library(self._path)  # Load the ctypes library
 
         # Hook the BH T-SNE function
         self._lib.pymodule_tsne.restype = None

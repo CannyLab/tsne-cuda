@@ -14,6 +14,7 @@ list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake/Modules)
 option(BUILD_PYTHON "Build python if ON" ON)
 option(USE_HIP "Build for AMD GPUs with HIP (ROCm) instead of CUDA" OFF)
 option(BUILD_TESTS "Build the GPU unit tests (uses GoogleTest)" OFF)
+option(TSNECUDA_PIP_WHEEL "Link for the pip wheel: static FAISS, BLAS and CUDA runtime, CUDA 13 libraries from NVIDIA's pip packages" OFF)
 #-------------------------------------------------------------------------------
 
 if(USE_HIP)
@@ -311,6 +312,39 @@ if(USE_HIP)
             OpenMP::OpenMP_CXX
             pthread
             -Wl,--allow-multiple-definition
+        )
+    endif()
+elseif(TSNECUDA_PIP_WHEEL)
+    # The pip wheel carries everything except cuBLAS, cuFFT and cuSPARSE, which
+    # come from NVIDIA's pip packages. CUDA code links the static CUDA runtime
+    # by default (CMAKE_CUDA_RUNTIME_LIBRARY), and FAISS is a static library,
+    # so its BLAS and LAPACK are linked here too.
+    if(NOT CUDAToolkit_VERSION_MAJOR EQUAL "13")
+        message(FATAL_ERROR "TSNECUDA_PIP_WHEEL needs CUDA 13, found ${CUDAToolkit_VERSION}")
+    endif()
+    find_package(LAPACK REQUIRED)
+    target_link_libraries(tsnecuda PRIVATE
+        ${FAISS_LIBRARIES}
+        ${LAPACK_LIBRARIES}
+        ${BLAS_LIBRARIES}
+        CUDA::cublas
+        CUDA::cufft
+        CUDA::cusparse
+    )
+    if(NOT WIN32)
+        target_link_libraries(tsnecuda PRIVATE
+            OpenMP::OpenMP_CXX
+            pthread
+            -Wl,--allow-multiple-definition
+            # Keep the symbols of FAISS, OpenBLAS and the CUDA runtime private,
+            # so they can't clash with other copies loaded in the same process.
+            -Wl,--exclude-libs,ALL
+        )
+        # NVIDIA's pip packages install the CUDA 13 libraries in
+        # site-packages/nvidia/cu13/lib, next to the tsnecuda package.
+        set_target_properties(tsnecuda PROPERTIES
+            BUILD_WITH_INSTALL_RPATH ON
+            INSTALL_RPATH "$ORIGIN/../nvidia/cu13/lib"
         )
     endif()
 else()

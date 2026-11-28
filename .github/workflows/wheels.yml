@@ -1,0 +1,81 @@
+# Builds the Windows pip wheel and checks that it installs and loads.
+# The Linux wheel is built with packaging/pip/Dockerfile; see packaging/pip/README.md.
+name: Wheels
+
+on:
+  push:
+    branches: [pip-wheels]
+    tags: ['*']
+  pull_request:
+    paths:
+      - '.github/workflows/wheels.yml'
+      - 'packaging/pip/**'
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      FAISS_VERSION: '1.14.3'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: build
+          create-args: >-
+            python=3.12 cmake ninja git pip setuptools wheel delvewheel
+            cuda-version=13.0 cuda-nvcc cuda-cudart-dev cuda-cudart-static
+            cuda-profiler-api libcublas-dev libcufft-dev libcusparse-dev
+            libblas=*=*openblas liblapack=*=*openblas
+          init-shell: cmd.exe
+
+      # FAISS takes most of the build time, so keep it between runs.
+      - name: Restore FAISS
+        id: faiss
+        uses: actions/cache/restore@v4
+        with:
+          path: faiss-install
+          key: faiss-${{ env.FAISS_VERSION }}-cuda13.0-win64-${{ hashFiles('packaging/pip/build_faiss_windows.bat', 'packaging/pip/faiss-patches/*') }}
+
+      - name: Build FAISS
+        if: steps.faiss.outputs.cache-hit != 'true'
+        shell: cmd /C CALL {0}
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          packaging\pip\build_faiss_windows.bat
+
+      - name: Save FAISS
+        if: steps.faiss.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: faiss-install
+          key: ${{ steps.faiss.outputs.cache-primary-key }}
+
+      - name: Build the wheel
+        shell: cmd /C CALL {0}
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          packaging\pip\build_windows.bat
+
+      # Install into a plain python.org Python with nothing from conda, and load
+      # the library. The runner has no GPU, so this checks that every DLL is found.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test the wheel
+        shell: pwsh
+        run: |
+          python -m venv "$env:RUNNER_TEMP\venv"
+          $py = "$env:RUNNER_TEMP\venv\Scripts\python.exe"
+          $wheel = Get-ChildItem wheelhouse\tsnecuda-*.whl | Select-Object -First 1
+          & $py -m pip install $wheel.FullName
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $py -c "import tsnecuda; from tsnecuda import TSNE; TSNE(); print('loaded', tsnecuda.__version__)"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-windows
+          path: wheelhouse/*.whl
