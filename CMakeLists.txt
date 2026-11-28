@@ -206,6 +206,10 @@ else()
         list(APPEND CUDA_OPTS -Xcompiler '-msse4' -Xcompiler '-m64' -Xcompiler '-mpopcnt')
     endif()
 endif()
+if(TSNECUDA_PIP_WHEEL)
+    # The wheel has to fit PyPI's file size limit.
+    list(APPEND CUDA_OPTS --compress-mode=size)
+endif()
 string (REPLACE ";" " " NVCC_FLAGS_STR "${CUDA_ARCH} ${CUDA_OPTS}")
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} ${NVCC_FLAGS_STR}")
 # list(APPEND CUDA_NVCC_FLAGS "--compiler-options -fPIC")
@@ -322,7 +326,13 @@ elseif(TSNECUDA_PIP_WHEEL)
     if(NOT CUDAToolkit_VERSION_MAJOR EQUAL "13")
         message(FATAL_ERROR "TSNECUDA_PIP_WHEEL needs CUDA 13, found ${CUDAToolkit_VERSION}")
     endif()
+    if(NOT WIN32)
+        # FindBLAS checks a static BLAS by linking a C program with it and
+        # OpenMP, but a static OpenBLAS also needs libm.
+        set(CMAKE_REQUIRED_LINK_OPTIONS -lm)
+    endif()
     find_package(LAPACK REQUIRED)
+    unset(CMAKE_REQUIRED_LINK_OPTIONS)
     target_link_libraries(tsnecuda PRIVATE
         ${FAISS_LIBRARIES}
         ${LAPACK_LIBRARIES}
@@ -336,10 +346,14 @@ elseif(TSNECUDA_PIP_WHEEL)
             OpenMP::OpenMP_CXX
             pthread
             -Wl,--allow-multiple-definition
-            # Keep the symbols of FAISS, OpenBLAS and the CUDA runtime private,
-            # so they can't clash with other copies loaded in the same process.
+            # Export only the Python entry point, so the FAISS, OpenBLAS and
+            # CUDA runtime code inside can't clash with other copies loaded
+            # in the same process.
             -Wl,--exclude-libs,ALL
+            -Wl,--version-script=${PROJECT_SOURCE_DIR}/packaging/pip/libtsnecuda.version
         )
+        set_property(TARGET tsnecuda APPEND PROPERTY
+            LINK_DEPENDS ${PROJECT_SOURCE_DIR}/packaging/pip/libtsnecuda.version)
         # NVIDIA's pip packages install the CUDA 13 libraries in
         # site-packages/nvidia/cu13/lib, next to the tsnecuda package.
         set_target_properties(tsnecuda PROPERTIES
@@ -417,8 +431,8 @@ endif()
 # Python library copy and build
 #-------------------------------------------------------------------------------
 if(BUILD_PYTHON)
-    find_package(PythonInterp REQUIRED)
-    find_package(PythonLibs REQUIRED)
+    # The package loads the library with ctypes, so the build needs neither
+    # a Python interpreter nor its headers.
     add_custom_target(python_source_files ALL SOURCES ${PYTHON_SOURCES})
     add_dependencies(python_source_files tsnecuda)
     add_custom_command(TARGET python_source_files POST_BUILD

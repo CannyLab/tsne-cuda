@@ -10,8 +10,8 @@
 setlocal
 if not defined FAISS_VERSION set "FAISS_VERSION=1.14.3"
 if not defined FAISS_PREFIX set "FAISS_PREFIX=%CD%\faiss-install"
-:: The same targets as tsne-cuda's own kernels for CUDA 13.
-set "CUDA_ARCHS=75-real;80-real;86-real;89-real;90-real;100-real;120-real;120-virtual"
+:: The same targets as the Linux wheel's FAISS; see Dockerfile.
+set "CUDA_ARCHS=75-real;80-real;90-real;100-real;120-real;120-virtual"
 
 git -c core.autocrlf=false clone --depth 1 --branch "v%FAISS_VERSION%" https://github.com/facebookresearch/faiss.git faiss-src
 if errorlevel 1 exit /b 1
@@ -22,6 +22,7 @@ for %%p in ("%~dp0faiss-patches\*.patch") do (
 
 :: C++20 and the conforming preprocessor, as tsne-cuda uses on Windows: FAISS's
 :: headers need C++20 under MSVC, and CUDA 13's CCCL needs /Zc:preprocessor.
+:: --compress-mode=size keeps the wheel under PyPI's file size limit.
 cmake -S faiss-src -B faiss-src\build -G Ninja ^
     -DCMAKE_BUILD_TYPE=Release ^
     -DCMAKE_INSTALL_PREFIX="%FAISS_PREFIX%" ^
@@ -38,7 +39,7 @@ cmake -S faiss-src -B faiss-src\build -G Ninja ^
     -DCMAKE_CUDA_ARCHITECTURES="%CUDA_ARCHS%" ^
     -DCMAKE_CUDA_RUNTIME_LIBRARY=Static ^
     -DCMAKE_CUDA_STANDARD=20 ^
-    -DCMAKE_CUDA_FLAGS="-w -Xcompiler /Zc:preprocessor -Xcompiler /bigobj"
+    -DCMAKE_CUDA_FLAGS="-w --compress-mode=size -Xcompiler /Zc:preprocessor -Xcompiler /bigobj"
 if errorlevel 1 exit /b 1
 cmake --build faiss-src\build --target faiss
 if errorlevel 1 exit /b 1

@@ -13,8 +13,12 @@ RPATH points there; on Windows, and on Linux when the NVIDIA packages are in a
 different site-packages, `tsnecuda/TSNE.py` finds them before loading the
 library.
 
-FAISS is built for the same GPUs as tsne-cuda's kernels: SASS for sm_75 to
-sm_120 and PTX for compute_120.
+tsne-cuda's own kernels have SASS for sm_75, sm_80, sm_86, sm_89, sm_90,
+sm_100 and sm_120, and PTX for compute_120. A static FAISS brings all of its
+GPU code into the wheel, so to stay under PyPI's 100 MB file limit it has SASS
+for one GPU per architecture family (sm_75, sm_80, sm_90, sm_100, sm_120; sm_80
+code also runs on sm_86 and sm_89 GPUs) plus compute_120 PTX. Both are built
+with `nvcc --compress-mode=size`.
 
 ## Linux
 
@@ -25,7 +29,9 @@ libgomp and tags the wheel manylinux_2_28. From the repository root:
 
 ```bash
 docker build -t tsnecuda-pip packaging/pip
-docker run --rm -v "$PWD":/src:ro -v "$PWD/wheelhouse":/out tsnecuda-pip \
+mkdir -p wheelhouse
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "$PWD":/src:ro -v "$PWD/wheelhouse":/out tsnecuda-pip \
     /src/packaging/pip/build_linux.sh
 ```
 

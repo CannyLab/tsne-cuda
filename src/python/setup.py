@@ -1,6 +1,6 @@
 import os
 
-from setuptools import setup
+from setuptools import Distribution, setup
 
 # Get version from version.txt
 with open('VERSION.txt', 'r') as vf:
@@ -10,6 +10,7 @@ with open('VERSION.txt', 'r') as vf:
 # example from conda-forge.
 install_requires = ['numpy>=1.14.1']
 cmdclass = {}
+distclass = Distribution
 if os.environ.get('TSNECUDA_PIP_WHEEL') == '1':
     # The pip wheel (built with -DTSNECUDA_PIP_WHEEL=ON) links FAISS, BLAS and
     # the CUDA runtime into libtsnecuda, and takes cuBLAS, cuFFT and cuSPARSE
@@ -24,16 +25,19 @@ if os.environ.get('TSNECUDA_PIP_WHEEL') == '1':
     except ImportError:  # setuptools < 70.1
         from wheel.bdist_wheel import bdist_wheel
 
+    class BinaryDistribution(Distribution):
+        # The package holds a native library, so it installs to platlib and
+        # the wheel gets a platform tag.
+        def has_ext_modules(self):
+            return True
+
     class PlatformWheel(bdist_wheel):
         # libtsnecuda is loaded with ctypes, not as a Python extension, so one
         # wheel serves every Python 3 version: tag it py3-none-<platform>.
-        def finalize_options(self):
-            super().finalize_options()
-            self.root_is_pure = False
-
         def get_tag(self):
             return ('py3', 'none') + tuple(super().get_tag()[2:])
 
+    distclass = BinaryDistribution
     cmdclass['bdist_wheel'] = PlatformWheel
 
 setup(
@@ -50,6 +54,7 @@ setup(
     long_description=open('README.txt').read(),
     install_requires=install_requires,
     cmdclass=cmdclass,
+    distclass=distclass,
     classifiers=[
         'Programming Language :: Python :: 3',
         'Operating System :: POSIX :: Linux',

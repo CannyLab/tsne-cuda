@@ -6,7 +6,8 @@
 # with the source tree at /src (read-only is fine) and the output directory at
 # /out:
 #
-#   docker run --rm -v "$PWD":/src:ro -v "$PWD/wheelhouse":/out tsnecuda-pip \
+#   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+#       -v "$PWD":/src:ro -v "$PWD/wheelhouse":/out tsnecuda-pip \
 #       /src/packaging/pip/build_linux.sh
 set -euxo pipefail
 
@@ -23,7 +24,7 @@ cmake --build "$BUILD" -j"$(nproc)"
 # (libgomp) and tags it manylinux. The CUDA libraries come from NVIDIA's pip
 # packages, and libcuda from the driver, so they stay out.
 cd "$BUILD/python"
-TSNECUDA_PIP_WHEEL=1 python3.12 -m pip wheel . --no-deps -w /tmp/dist
+TSNECUDA_PIP_WHEEL=1 python3.12 -m pip wheel . --no-deps --no-build-isolation -w /tmp/dist
 auditwheel repair /tmp/dist/tsnecuda-*.whl -w /out \
     --plat manylinux_2_28_x86_64 \
     --exclude libcuda.so.1 \
