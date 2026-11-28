@@ -2,8 +2,8 @@ cmake_minimum_required (VERSION 3.20)
 project(tsnecuda)
 set (CMAKE_PROJECT_VERSION 4)
 set (CMAKE_PROJECT_VERSION_MAJOR 4)
-set (CMAKE_PROJECT_VERSION_MINOR 1)
-set (CMAKE_PROJECT_VERSION_PATCH 1)
+set (CMAKE_PROJECT_VERSION_MINOR 2)
+set (CMAKE_PROJECT_VERSION_PATCH 0)
 set (CMAKE_PROJECT_VERSION_PATH 0)
 set (CMAKE_SKIP_RULE_DEPENDENCY TRUE)
 set (CMAKE_EXPORT_COMPILE_COMMANDS 1)
@@ -14,6 +14,7 @@ list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake/Modules)
 option(BUILD_PYTHON "Build python if ON" ON)
 option(USE_HIP "Build for AMD GPUs with HIP (ROCm) instead of CUDA" OFF)
 option(BUILD_TESTS "Build the GPU unit tests (uses GoogleTest)" OFF)
+option(TSNECUDA_PIP_WHEEL "Link for the pip wheel: static FAISS, BLAS and CUDA runtime, CUDA 13 libraries from NVIDIA's pip packages" OFF)
 #-------------------------------------------------------------------------------
 
 if(USE_HIP)
@@ -205,6 +206,10 @@ else()
         list(APPEND CUDA_OPTS -Xcompiler '-msse4' -Xcompiler '-m64' -Xcompiler '-mpopcnt')
     endif()
 endif()
+if(TSNECUDA_PIP_WHEEL)
+    # The wheel has to fit PyPI's file size limit.
+    list(APPEND CUDA_OPTS --compress-mode=size)
+endif()
 string (REPLACE ";" " " NVCC_FLAGS_STR "${CUDA_ARCH} ${CUDA_OPTS}")
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} ${NVCC_FLAGS_STR}")
 # list(APPEND CUDA_NVCC_FLAGS "--compiler-options -fPIC")
@@ -313,6 +318,49 @@ if(USE_HIP)
             -Wl,--allow-multiple-definition
         )
     endif()
+elseif(TSNECUDA_PIP_WHEEL)
+    # The pip wheel carries everything except cuBLAS, cuFFT and cuSPARSE, which
+    # come from NVIDIA's pip packages. CUDA code links the static CUDA runtime
+    # by default (CMAKE_CUDA_RUNTIME_LIBRARY), and FAISS is a static library,
+    # so its BLAS and LAPACK are linked here too.
+    if(NOT CUDAToolkit_VERSION_MAJOR EQUAL "13")
+        message(FATAL_ERROR "TSNECUDA_PIP_WHEEL needs CUDA 13, found ${CUDAToolkit_VERSION}")
+    endif()
+    if(NOT WIN32)
+        # FindBLAS checks a static BLAS by linking a C program with it and
+        # OpenMP, but a static OpenBLAS also needs libm.
+        set(CMAKE_REQUIRED_LINK_OPTIONS -lm)
+    endif()
+    find_package(LAPACK REQUIRED)
+    unset(CMAKE_REQUIRED_LINK_OPTIONS)
+    target_link_libraries(tsnecuda PRIVATE
+        ${FAISS_LIBRARIES}
+        ${LAPACK_LIBRARIES}
+        ${BLAS_LIBRARIES}
+        CUDA::cublas
+        CUDA::cufft
+        CUDA::cusparse
+    )
+    if(NOT WIN32)
+        target_link_libraries(tsnecuda PRIVATE
+            OpenMP::OpenMP_CXX
+            pthread
+            -Wl,--allow-multiple-definition
+            # Export only the Python entry point, so the FAISS, OpenBLAS and
+            # CUDA runtime code inside can't clash with other copies loaded
+            # in the same process.
+            -Wl,--exclude-libs,ALL
+            -Wl,--version-script=${PROJECT_SOURCE_DIR}/packaging/pip/libtsnecuda.version
+        )
+        set_property(TARGET tsnecuda APPEND PROPERTY
+            LINK_DEPENDS ${PROJECT_SOURCE_DIR}/packaging/pip/libtsnecuda.version)
+        # NVIDIA's pip packages install the CUDA 13 libraries in
+        # site-packages/nvidia/cu13/lib, next to the tsnecuda package.
+        set_target_properties(tsnecuda PROPERTIES
+            BUILD_WITH_INSTALL_RPATH ON
+            INSTALL_RPATH "$ORIGIN/../nvidia/cu13/lib"
+        )
+    endif()
 else()
     target_link_libraries(tsnecuda PRIVATE
         CUDA::cudart
@@ -383,8 +431,8 @@ endif()
 # Python library copy and build
 #-------------------------------------------------------------------------------
 if(BUILD_PYTHON)
-    find_package(PythonInterp REQUIRED)
-    find_package(PythonLibs REQUIRED)
+    # The package loads the library with ctypes, so the build needs neither
+    # a Python interpreter nor its headers.
     add_custom_target(python_source_files ALL SOURCES ${PYTHON_SOURCES})
     add_dependencies(python_source_files tsnecuda)
     add_custom_command(TARGET python_source_files POST_BUILD

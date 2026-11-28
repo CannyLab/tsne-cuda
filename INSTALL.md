@@ -6,29 +6,17 @@ Conda binaries for Linux and Windows (x86_64) are available through conda-forge.
 
 ## Pip installation
 
-Prebuilt wheels for Linux (x86_64) are attached to the [4.1.0 release](https://github.com/CannyLab/tsne-cuda/releases/tag/4.1.0) and listed at https://tsnecuda.isx.ai/tsnecuda_stable.html. 4.1.1 changed only the Windows build, so it has no wheels of its own. One wheel works with every Python 3 version. Wheels don't include FAISS or the CUDA libraries, so install those first. Install the FAISS version the wheel was built against: FAISS's C++ ABI changes between releases, and a wheel won't load against a different version.
-
-| Wheel | Native code for | Runtime libraries from conda-forge |
-|---|---|---|
-| `4.1.0+cu118` | sm_52 to sm_86 (Maxwell to Ampere) | `"libfaiss=1.9.0=*cuda118*"` |
-| `4.1.0+cu124` | sm_70 to sm_90 (Volta to Hopper) | `"libfaiss=1.9.0=*cuda126*" libcufft libcusparse` |
-| `4.1.0+cu126` | sm_70 to sm_90 (Volta to Hopper) | `"libfaiss=1.9.0=*cuda126*" libcufft libcusparse` |
-| `4.1.0+cu129` | sm_70 to sm_120 (Volta to Blackwell) | `"libfaiss=1.9.0=*cuda126*" libcufft libcusparse` |
-| `4.1.0+cu130` | sm_75 to sm_120 (Turing to Blackwell) | `"libfaiss=1.14.3=*cuda130*" libcufft libcusparse` |
-
-Each wheel also carries PTX (compute_80 in cu118, compute_90 in cu124 and cu126, compute_120 in cu129 and cu130), so GPUs newer than the list compile the kernels on first use. Maxwell and Pascal GPUs need the cu118 wheel or a source build.
-
-For example, with the CUDA 12.9 wheel:
 ```
-conda create -n tsnecuda -c conda-forge python=3.12 "libfaiss=1.9.0=*cuda126*" libcufft libcusparse
-conda activate tsnecuda
-pip install https://github.com/CannyLab/tsne-cuda/releases/download/4.1.0/tsnecuda-4.1.0+cu129-py3-none-any.whl
-conda env config vars set LD_LIBRARY_PATH=$CONDA_PREFIX/lib
-conda activate tsnecuda
+pip install tsnecuda
 ```
-The library looks for FAISS and the CUDA libraries on `LD_LIBRARY_PATH`. The `conda env config vars` line sets it each time the environment is activated. Without it, using `TSNE` fails with an error naming `libtsnecuda.so`.
 
-`conda install -c conda-forge tsnecuda` installs all of this for you, for CUDA 12.9 and 13.x on Linux and Windows.
+The wheels on PyPI are for Linux (x86_64, glibc 2.28 or newer: RHEL 8, Ubuntu 20.04, Debian 10 and later) and Windows (x86_64), and one wheel works with every Python 3 version. They need an NVIDIA GPU from the Turing generation or newer (compute capability 7.5 and up: RTX 20 series, T4 and later) and an NVIDIA driver from release 580 or newer, which `nvidia-smi` shows.
+
+FAISS is built into the wheel, and pip installs cuBLAS, cuFFT and cuSPARSE from NVIDIA's CUDA 13 packages (`nvidia-cublas`, `nvidia-cufft` and `nvidia-cusparse`, about 1 GB, shared with PyTorch's CUDA 13 builds). No conda environment, CUDA toolkit or `LD_LIBRARY_PATH` setting is needed.
+
+The wheels carry native code for Turing to Blackwell (sm_75 to sm_120) and PTX for compute_120, so newer GPUs compile the kernels on first use.
+
+For older GPUs or drivers, the conda-forge package also has CUDA 12.9 builds, and the [4.1.0 release](https://github.com/CannyLab/tsne-cuda/releases/tag/4.1.0) has wheels for CUDA 11.8 to 13.0 that run with a matching FAISS from conda-forge, including Maxwell and Pascal GPUs with the cu118 wheel.
 
 
 ## From source

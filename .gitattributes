@@ -1,0 +1,4 @@
+# Windows batch files need CRLF line endings, and the FAISS patches must apply
+# byte for byte.
+*.bat text eol=crlf
+packaging/pip/faiss-patches/*.patch -text

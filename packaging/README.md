@@ -5,28 +5,14 @@
  https://opensource.org/licenses/MIT
 -->
 
-# Building
+# Packaging
 
-To build the packages for both pip and for anaconda, we first need to compile the sources. For each CUDA version,
-we have to compile the sources independently with:
-
-```bash
-docker build . -f ./packaging/Dockerfile.cuda10.2 -t tsnecuda-docker-10.2
-docker run -it --mount src=$(realpath ./build),target='/artifacts',type=bind tsnecuda-docker-10.2:latest
-```
-
-# Anaconda
-First, build all of the independent CUDA source files with the above. We can then deploy the conda packages with:
-```
-conda-build -c pytorch ./packaging/conda/
-anaconda upload $PACKAGE
-```
-
-# PyPi
-First, build all of the independent CUDA source files with the above. We can then deploy the pypi package with:
-```
-cd build/build_10.2/ && python3 setup.py bdist_wheel
-python3 -m twine upload dist/*
-```
-
-For the other files, the mirror servers at tsnecuda.isx.ai need to be updated.
+- **pip**: `pip install tsnecuda` installs the wheels built from `pip/`, for
+  Linux and Windows with CUDA 13. See [pip/README.md](pip/README.md) for how
+  they are built and tested.
+- **conda**: conda-forge builds the conda packages from
+  [tsnecuda-feedstock](https://github.com/conda-forge/tsnecuda-feedstock).
+- `conda/` is the recipe for the 3.0 packages on the `cannylab` channel, from
+  before the feedstock.
+- `pypi_extra_hosts/` holds the pages of the older pip index at
+  https://tsnecuda.isx.ai, which lists the 4.1.0 wheels and earlier.
