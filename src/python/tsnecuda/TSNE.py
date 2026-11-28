@@ -69,18 +69,22 @@ def _preload_pip_cuda_libraries():
 
 
 def _load_library(package_dir):
+    # ctypes.CDLL rather than numpy.ctypeslib.load_library, which goes through
+    # ctypes.cdll[...] and turns a failed load into an AttributeError that
+    # hides the reason (such as a missing libcublas).
     global _lib
     if _lib is None:
         _add_dll_directories(package_dir)
+        path = os.path.join(package_dir, 'libtsnecuda.dll' if os.name == 'nt' else 'libtsnecuda.so')
         try:
-            _lib = N.ctypeslib.load_library('libtsnecuda', package_dir)
+            _lib = ctypes.CDLL(path)
         except OSError:
             # The wheel's libtsnecuda.so finds NVIDIA's libraries when pip
             # installed them in the same site-packages. If they are elsewhere,
             # for example in the user site-packages, load them first and retry.
             if os.name == 'nt' or not _preload_pip_cuda_libraries():
                 raise
-            _lib = N.ctypeslib.load_library('libtsnecuda', package_dir)
+            _lib = ctypes.CDLL(path)
     return _lib
 
 
