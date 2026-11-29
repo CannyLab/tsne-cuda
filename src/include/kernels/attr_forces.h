@@ -18,8 +18,6 @@ namespace tsnecuda
 
 void ComputeAttractiveForces(
     tsnecuda::GpuOptions &gpu_opt,
-    cusparseHandle_t &handle,
-    cusparseMatDescr_t &descr,
     thrust::device_vector<float> &attr_forces,
     thrust::device_vector<float> &sparse_pij,
     thrust::device_vector<int> &pij_row_ptr,
@@ -32,8 +30,6 @@ void ComputeAttractiveForces(
 
 void ComputeAttractiveForcesV2(
     tsnecuda::GpuOptions &gpu_opt,
-    cusparseHandle_t &handle,
-    cusparseMatDescr_t &descr,
     thrust::device_vector<float> &attr_forces,
     thrust::device_vector<float> &sparse_pij,
     thrust::device_vector<int> &pij_row_ptr,

@@ -50,8 +50,6 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
     // TODO: Allow for multi-stream on the computation, since we can overlap portions of our computation to be quicker.
     cublasHandle_t dense_handle;
     CublasSafeCall(cublasCreate(&dense_handle));
-    cusparseHandle_t sparse_handle;
-    CusparseSafeCall(cusparseCreate(&sparse_handle));
 
     // TODO: Pre-allocate device memory, and look for the ability to reuse in our code
 
@@ -59,11 +57,6 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
     // TODO: Add new GPUs to the gpu_opt, and tune for that.
     const int num_blocks = gpu_opt.sm_count;
 
-    // Construct sparse matrix descriptor
-    cusparseMatDescr_t sparse_matrix_descriptor;
-    cusparseCreateMatDescr(&sparse_matrix_descriptor);
-    cusparseSetMatType(sparse_matrix_descriptor, CUSPARSE_MATRIX_TYPE_GENERAL);
-    cusparseSetMatIndexBase(sparse_matrix_descriptor, CUSPARSE_INDEX_BASE_ZERO);
 
     // Setup some return information if we're working on snapshots
     // TODO: Add compile flag to remove snapshotting for timing parity

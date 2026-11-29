@@ -56,7 +56,6 @@ __host__ __device__ int iDivUp(int, int);
 // functions, not extern "C", because MSVC assumes extern "C" functions never
 // throw.
 void CublasSafeCall(cublasStatus_t);
-void CusparseSafeCall(cusparseStatus_t err);
 void CufftSafeCall(cufftResult err);
 void GpuErrorCheck(cudaError_t ans);
 

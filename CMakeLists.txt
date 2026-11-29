@@ -85,7 +85,6 @@ if(USE_HIP)
     find_package(hip REQUIRED)
     find_package(hipblas REQUIRED)
     find_package(hipfft REQUIRED)
-    find_package(hipsparse REQUIRED)
     find_package(rocthrust REQUIRED)
 else()
 find_package(CUDAToolkit REQUIRED)
@@ -308,7 +307,6 @@ if(USE_HIP)
         hip::host
         roc::hipblas
         hip::hipfft
-        roc::hipsparse
         roc::rocthrust
         ${FAISS_LIBRARIES}
     )
@@ -320,7 +318,7 @@ if(USE_HIP)
         )
     endif()
 elseif(TSNECUDA_PIP_WHEEL)
-    # The pip wheel carries everything except cuBLAS, cuFFT and cuSPARSE, which
+    # The pip wheel carries everything except cuBLAS and cuFFT, which
     # come from NVIDIA's pip packages. CUDA code links the static CUDA runtime
     # by default (CMAKE_CUDA_RUNTIME_LIBRARY), and FAISS is a static library,
     # so its BLAS and LAPACK are linked here too.
@@ -340,7 +338,6 @@ elseif(TSNECUDA_PIP_WHEEL)
         ${BLAS_LIBRARIES}
         CUDA::cublas
         CUDA::cufft
-        CUDA::cusparse
     )
     if(NOT WIN32)
         target_link_libraries(tsnecuda PRIVATE
@@ -369,7 +366,6 @@ else()
         # CUDA::cublasLt
         CUDA::cufft
         CUDA::cufftw
-        CUDA::cusparse
     )
     if(NOT WIN32)
         target_link_libraries(tsnecuda PRIVATE
@@ -419,10 +415,10 @@ if(BUILD_TESTS)
         target_include_directories(tsnecuda_test BEFORE PRIVATE ${PROJECT_SOURCE_DIR}/hip_compat)
         target_compile_options(tsnecuda_test PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-Wno-register>)
         target_link_libraries(tsnecuda_test PRIVATE
-            hip::host roc::hipblas hip::hipfft roc::hipsparse roc::rocthrust)
+            hip::host roc::hipblas hip::hipfft roc::rocthrust)
     else()
         target_link_libraries(tsnecuda_test PRIVATE
-            CUDA::cudart CUDA::cublas CUDA::cufft CUDA::cusparse)
+            CUDA::cudart CUDA::cublas CUDA::cufft)
     endif()
     target_link_libraries(tsnecuda_test PRIVATE GTest::gtest_main)
     add_test(NAME tsnecuda_test COMMAND tsnecuda_test)

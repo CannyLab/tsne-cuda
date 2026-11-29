@@ -43,8 +43,6 @@ __global__ void ComputePijxQijKernel(
 
 void tsnecuda::ComputeAttractiveForces(
     tsnecuda::GpuOptions &gpu_opt,
-    cusparseHandle_t &handle,
-    cusparseMatDescr_t &descr,
     thrust::device_vector<float> &attr_forces,
     thrust::device_vector<float> &sparse_pij,
     thrust::device_vector<int> &pij_row_ptr,
@@ -107,8 +105,6 @@ __global__ void ComputePijxQijKernelV2(
 
 void tsnecuda::ComputeAttractiveForcesV2(
     tsnecuda::GpuOptions &gpu_opt,
-    cusparseHandle_t &handle,
-    cusparseMatDescr_t &descr,
     thrust::device_vector<float> &attr_forces,
     thrust::device_vector<float> &sparse_pij,
     thrust::device_vector<int> &pij_row_ptr,

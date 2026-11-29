@@ -21,12 +21,12 @@ from collections import namedtuple
 _dll_directories = []
 _lib = None
 
-# The pip wheel takes cuBLAS, cuFFT and cuSPARSE from NVIDIA's pip packages
-# (nvidia-cublas, nvidia-cufft, nvidia-cusparse), which install the CUDA 13
-# libraries under site-packages/nvidia/cu13. Listed so that each library's
-# dependencies are loaded before it.
+# The pip wheel takes cuBLAS and cuFFT from NVIDIA's pip packages
+# (nvidia-cublas, nvidia-cufft), which install the CUDA 13 libraries under
+# site-packages/nvidia/cu13. Listed so that each library's dependencies are
+# loaded before it (cuFFT needs nvJitLink).
 _PIP_CUDA_LIBRARIES = ['libnvJitLink.so.13', 'libcublasLt.so.13', 'libcublas.so.13',
-                       'libcufft.so.12', 'libcusparse.so.12']
+                       'libcufft.so.12']
 
 
 def _pip_cuda_directories(*parts):
