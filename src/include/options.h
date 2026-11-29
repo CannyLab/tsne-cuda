@@ -13,7 +13,9 @@
 #include <time.h>
 #include <cstdlib>
 #include <iostream>
+#include <string>
 #include <faiss/MetricType.h>
+#include "util/cuda_utils.h"
 
 namespace tsnecuda
 {
@@ -174,10 +176,7 @@ namespace tsnecuda
             if (this->num_dims == 0)
                 return false;
             if (this->num_snapshots < 2 && this->return_style == RETURN_STYLE::SNAPSHOT)
-            {
-                std::cout << "E: Need to record more than 1 snapshot when using snapshot capture. Use 'once' capture if you only want one return." << std::endl;
                 return false;
-            }
 
             // Perhaps in the future this will be more exciting
             // and do much cleaner evaluation
@@ -226,12 +225,21 @@ namespace tsnecuda
         // Constructors
         GpuOptions(int device)
         {
-            // Setup defaults based on CUDA device
+            // Setup defaults based on CUDA device. Fail with a clear message
+            // when there is no usable GPU (no device, or a driver older than
+            // the CUDA runtime).
+            int device_count = 0;
+            const cudaError_t count_error = cudaGetDeviceCount(&device_count);
+            if (count_error != cudaSuccess)
+                throw tsnecuda::Error(std::string("No usable CUDA GPU: ") + cudaGetErrorString(count_error));
+            if (device < 0 || device >= device_count)
+                throw tsnecuda::Error("GPU device " + std::to_string(device) + " does not exist; " +
+                                      std::to_string(device_count) + " found.");
             cudaDeviceProp device_properties;
-            cudaGetDeviceProperties(&device_properties, device);
+            GpuErrorCheck(cudaGetDeviceProperties(&device_properties, device));
 
             // Set the device to be used
-            cudaSetDevice(device);
+            GpuErrorCheck(cudaSetDevice(device));
 
             // Set some base variables
             this->warp_size = device_properties.warpSize;

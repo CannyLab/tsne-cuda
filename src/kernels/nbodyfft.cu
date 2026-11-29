@@ -437,8 +437,7 @@ void tsnecuda::NbodyFFT2D(
     // The strict kernels are written for the values fit_tsne.cu uses.
     if (strict && (n_interpolation_points != 3 || n_terms != 4))
     {
-        std::cerr << "E: NbodyFFT2D needs 3 interpolation points and 4 terms" << std::endl;
-        exit(1);
+        throw tsnecuda::Error("NbodyFFT2D's strict mode needs 3 interpolation points and 4 terms.");
     }
     const int num_threads = gpu_opt.fft_kernel_threads;
     int num_blocks = (N + num_threads - 1) / num_threads;

@@ -13,6 +13,7 @@ import numpy as N
 import ctypes
 from ctypes import c_int, c_float, c_bool, POINTER
 import os
+import warnings
 import sys
 from collections import namedtuple
 
@@ -102,7 +103,8 @@ TsneConfig = namedtuple(
      'post_exaggeration_momentum', 'theta', 'epssq', 'min_gradient_norm', 'initialization_type',
      'preinit_data', 'dump_points', 'dump_file', 'dump_interval', 'use_interactive',
      'viz_server', 'viz_timeout', 'verbosity', 'print_interval', 'gpu_device', 'return_style',
-     'num_snapshots', 'distance_metric', 'strict', 'kl_divergence'])
+     'num_snapshots', 'distance_metric', 'strict', 'kl_divergence', 'error_message',
+     'error_message_size'])
 
 
 class TSNE(object):
@@ -225,16 +227,21 @@ class TSNE(object):
         elif return_style == 'snapshots':
             self.return_style = 1
         self.num_snapshots = int(num_snapshots)
+        if self.return_style == 1 and self.num_snapshots < 2:
+            raise ValueError("return_style='snapshots' needs num_snapshots >= 2.")
 
         # Build the hooks for the BH T-SNE library
         self._path = os.path.dirname(__file__)
         self._lib = _load_library(self._path)  # Load the ctypes library
 
-        # Hook the BH T-SNE function
-        self._lib.pymodule_tsne.restype = None
+        # Hook the BH T-SNE function. It returns 0, or 1 after writing an
+        # error message.
+        self._lib.pymodule_tsne.restype = c_int
         tsne_argtypes = TsneConfig(
-            result=N.ctypeslib.ndpointer(
-                N.float32, ndim=2, flags='ALIGNED, F_CONTIGUOUS, WRITEABLE'),
+            # An (n, 2) array in Fortran order, or (num_snapshots, 2, n) in C
+            # order for snapshots: either way each embedding is all the x
+            # coordinates, then all the y coordinates.
+            result=N.ctypeslib.ndpointer(N.float32, flags='ALIGNED, WRITEABLE'),
             points=N.ctypeslib.ndpointer(
                 N.float32, ndim=2, flags='ALIGNED, CONTIGUOUS'),
             dims=POINTER(N.ctypeslib.c_intp),
@@ -272,6 +279,9 @@ class TSNE(object):
             strict=c_bool,
             kl_divergence=N.ctypeslib.ndpointer(
                 N.float32, ndim=1, flags='ALIGNED, C_CONTIGUOUS, WRITEABLE'),
+            error_message=N.ctypeslib.ndpointer(
+                N.uint8, ndim=1, flags='ALIGNED, C_CONTIGUOUS, WRITEABLE'),
+            error_message_size=c_int,
         )
 
         self._lib.pymodule_tsne.argtypes = list(tsne_argtypes)
@@ -284,13 +294,32 @@ class TSNE(object):
 
         Keyword Arguments:
             y {None} -- The initialization to use for the T-SNE (default: {None})
+
+        Returns:
+            The embedding, shape (n_points, 2). With return_style='snapshots',
+            shape (num_snapshots, n_points, 2): the embedding at evenly spaced
+            iterations from the first, ending with the final embedding.
         """
 
         # Setup points/embedding requirements
         self.points = N.require(X, N.float32, ['CONTIGUOUS', 'ALIGNED'])
-        self.embedding = N.zeros(shape=(X.shape[0], self.n_components))
-        self.embedding = N.require(self.embedding, N.float32, [
-                                   'F_CONTIGUOUS', 'ALIGNED', 'WRITEABLE'])
+
+        # Each point's similarities spread over its num_neighbors - 1 nearest
+        # other points (the first neighbor is the point itself). Spread evenly,
+        # they have a perplexity of exactly that many, so a perplexity at least
+        # that high cannot be reached, and every neighbor gets the same weight.
+        neighbors = min(self.num_neighbors, X.shape[0]) - 1
+        if self.perplexity >= neighbors:
+            warnings.warn(
+                'perplexity=%g cannot be reached with %d neighbors per point, so all of them get '
+                'the same weight. Use a lower perplexity, or num_neighbors of about '
+                '3 * perplexity.' % (self.perplexity, neighbors), stacklevel=2)
+        if self.return_style == 1:
+            # The library writes num_snapshots embeddings, one after another.
+            self._result = N.zeros((self.num_snapshots, self.n_components, X.shape[0]),
+                                   dtype=N.float32)
+        else:
+            self._result = N.zeros((X.shape[0], self.n_components), dtype=N.float32, order='F')
 
         # Handle Initialization
         if y is None and self.random_seed is not None:
@@ -317,10 +346,18 @@ class TSNE(object):
                                      'CONTIGUOUS', 'ALIGNED'])
 
         self._kl_divergence = N.zeros(1, dtype=N.float32)
-        tsne_args = self._construct_tsne_args(self.embedding, self.points)
+        self._error_message = N.zeros(4096, dtype=N.uint8)
+        tsne_args = self._construct_tsne_args(self._result, self.points)
 
-        self._lib.pymodule_tsne(*tsne_args)
+        if self._lib.pymodule_tsne(*tsne_args) != 0:
+            message = self._error_message.tobytes().split(b'\0', 1)[0]
+            raise RuntimeError('tsnecuda: ' + message.decode('utf-8', 'replace'))
         self.kl_divergence_ = float(self._kl_divergence[0])
+        if self.return_style == 1:
+            # Shape (num_snapshots, n_samples, 2); the last is the final embedding.
+            self.embedding = N.ascontiguousarray(self._result.transpose(0, 2, 1))
+        else:
+            self.embedding = self._result
         return self.embedding
 
     def _construct_tsne_args(self, result_array, input_array):
@@ -359,6 +396,8 @@ class TSNE(object):
             distance_metric=c_int(self.metric),
             strict=c_bool(self.strict),
             kl_divergence=self._kl_divergence,
+            error_message=self._error_message,
+            error_message_size=c_int(self._error_message.size),
         )
 
         return tsne_args

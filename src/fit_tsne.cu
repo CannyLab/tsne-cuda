@@ -36,10 +36,7 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
 
     // Check the validity of the options file
     if (!opt.validate())
-    {
-        std::cout << "E: Invalid options file. Terminating." << std::endl;
-        return;
-    }
+        throw tsnecuda::Error("Invalid options: no points, or fewer than 2 snapshots with return_style='snapshots'.");
 
     START_IL_TIMER();
 
@@ -70,11 +67,13 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
 
     // Setup some return information if we're working on snapshots
     // TODO: Add compile flag to remove snapshotting for timing parity
+    // return_data holds num_snapshots embeddings: num_snapshots - 1 taken
+    // every snap_interval steps from step 0, then the final one.
     int snap_num = 0;
     int snap_interval = 1;
     if (opt.return_style == tsnecuda::RETURN_STYLE::SNAPSHOT)
     {
-        snap_interval = opt.iterations / (opt.num_snapshots - 1);
+        snap_interval = std::max(1, opt.iterations / (opt.num_snapshots - 1));
     }
 
     // Get constants from options
@@ -153,6 +152,11 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
     thrust::device_vector<uint8_t> pij_kl_weights_device(num_points * num_neighbors);
     tsnecuda::util::SymmetrizeMatrixV2(pij_device, pij_kl_weights_device, pij_non_symmetric_device,
                                        pij_indices_device, num_points, num_neighbors);
+    // For applying one-way entries to their other point in strict mode
+    tsnecuda::OneWayEntries one_way;
+    if (opt.strict)
+        tsnecuda::BuildOneWayEntries(one_way, pij_device, pij_indices_device, pij_kl_weights_device,
+                                     num_points, num_neighbors);
 
     // Clean up memory
     pij_non_symmetric_device.clear();
@@ -213,8 +217,7 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
         }
         else
         {
-            std::cerr << "E: Invalid initialization. Initialization points are null." << std::endl;
-            exit(1);
+            throw tsnecuda::Error("Invalid initialization: the initial points are null.");
         }
     }
     else if (opt.initialization == tsnecuda::TSNE_INIT::VECTOR)
@@ -226,14 +229,12 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
         }
         else
         {
-            std::cerr << "E: Invalid initialization. Initialization points are null." << std::endl;
-            exit(1);
+            throw tsnecuda::Error("Invalid initialization: the initial points are null.");
         }
     }
     else
     { // Invalid initialization
-        std::cerr << "E: Invalid initialization type specified." << std::endl;
-        exit(1);
+        throw tsnecuda::Error("Invalid initialization type.");
     }
 
     END_IL_TIMER(_time_init_low_dim);
@@ -497,11 +498,14 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
                                             attractive_forces_device,
                                             pij_device,
                                             pij_indices_device,
+                                            pij_kl_weights_device,
                                             pij_workspace_device,
                                             points_device,
                                             ones_device,
                                             num_points,
-                                            num_neighbors);
+                                            num_neighbors,
+                                            opt.strict,
+                                            one_way);
 
         END_IL_TIMER(_time_attr);
         START_IL_TIMER();
@@ -579,7 +583,8 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
         }
 
         // Handle snapshoting
-        if (opt.return_style == tsnecuda::RETURN_STYLE::SNAPSHOT && step % snap_interval == 0 && opt.return_data != nullptr)
+        if (opt.return_style == tsnecuda::RETURN_STYLE::SNAPSHOT && step % snap_interval == 0 &&
+            snap_num < opt.num_snapshots - 1 && opt.return_data != nullptr)
         {
             thrust::copy(points_device.begin(),
                          points_device.end(),
@@ -631,10 +636,12 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
         thrust::copy(points_device.begin(), points_device.end(), opt.return_data);
     }
 
-    // Handle snapshoting
+    // Handle snapshoting: the final embedding fills the remaining snapshots
+    // (more than one if min_gradient_norm stopped the run early).
     if (opt.return_style == tsnecuda::RETURN_STYLE::SNAPSHOT && opt.return_data != nullptr)
     {
-        thrust::copy(points_device.begin(), points_device.end(), snap_num * opt.num_points * 2 + opt.return_data);
+        for (; snap_num < opt.num_snapshots; snap_num++)
+            thrust::copy(points_device.begin(), points_device.end(), snap_num * opt.num_points * 2 + opt.return_data);
     }
 
     // Return some final values

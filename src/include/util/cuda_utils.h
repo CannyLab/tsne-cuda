@@ -35,13 +35,30 @@
 #define CUDA_UTILITIES_CUH
 
 #include <cstdlib>
+#include <stdexcept>
+#include <string>
 #include "common.h"
 
+namespace tsnecuda
+{
+    // Thrown for CUDA and library errors and for invalid options.
+    // pymodule_tsne passes the message to Python, which raises RuntimeError,
+    // instead of the process exiting.
+    class Error : public std::runtime_error
+    {
+    public:
+        explicit Error(const std::string &message) : std::runtime_error(message) {}
+    };
+} // namespace tsnecuda
+
 __host__ __device__ int iDivUp(int, int);
-extern "C" void CublasSafeCall(cublasStatus_t);
-extern "C" void CusparseSafeCall(cusparseStatus_t err);
-extern "C" void CufftSafeCall(cufftResult err);
-extern "C" void GpuErrorCheck(cudaError_t ans);
+// These throw tsnecuda::Error when the status is not success. They are C++
+// functions, not extern "C", because MSVC assumes extern "C" functions never
+// throw.
+void CublasSafeCall(cublasStatus_t);
+void CusparseSafeCall(cusparseStatus_t err);
+void CufftSafeCall(cufftResult err);
+void GpuErrorCheck(cudaError_t ans);
 
 // Kernel-synchronization mode. By default the per-iteration kernels run
 // asynchronously - kernels issued on the default stream are already correctly
