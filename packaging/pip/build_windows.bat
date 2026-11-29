@@ -28,10 +28,10 @@ popd
 :: packages, so they stay out.
 for %%w in (build-wheel\python\dist\tsnecuda-*.whl) do (
     delvewheel show --analyze-existing --add-path "%CONDA_PREFIX%\Library\bin" ^
-        --no-dll "cublas64_13.dll;cublasLt64_13.dll;cufft64_12.dll;cusparse64_12.dll;nvJitLink_130_0.dll" ^
+        --no-dll "cublas64_13.dll;cublasLt64_13.dll;cufft64_12.dll;nvJitLink_130_0.dll" ^
         "%%w"
     delvewheel repair --analyze-existing --add-path "%CONDA_PREFIX%\Library\bin" ^
-        --no-dll "cublas64_13.dll;cublasLt64_13.dll;cufft64_12.dll;cusparse64_12.dll;nvJitLink_130_0.dll" ^
+        --no-dll "cublas64_13.dll;cublasLt64_13.dll;cufft64_12.dll;nvJitLink_130_0.dll" ^
         -w wheelhouse "%%w"
     if errorlevel 1 exit /b 1
 )

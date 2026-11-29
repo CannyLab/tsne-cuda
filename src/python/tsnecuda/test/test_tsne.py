@@ -1,8 +1,8 @@
 """GPU tests of embedding quality.
 
-t-SNE is not bitwise reproducible (the kernels accumulate with atomics), so
-these tests check quality metrics rather than exact values. They need a GPU
-and scikit-learn. Run them with
+Most tests check quality metrics rather than exact values: a run is bitwise
+reproducible only in strict mode (on by default with a random_seed), and only
+on the same GPU model. They need a GPU and scikit-learn. Run them with
 
     python -m pytest -v build/python/tsnecuda/test
 
@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import warnings
 
 import numpy as np
 import pytest
@@ -156,6 +157,139 @@ def test_blobs_clusters_cpu_neighbors():
     # points the probed cells can hold fewer than 1024 points, and FAISS then
     # pads the neighbor list with -1.
     assert _blobs_ari(10000, num_neighbors=1024) >= 0.9
+
+
+def test_random_seed_reproducible():
+    # #44, #129: the same seed gives the same embedding, a different one not.
+    X, _ = _digits()
+    first = TSNE(perplexity=30, random_seed=7)
+    a = first.fit_transform(X)
+    second = TSNE(perplexity=30, random_seed=7)
+    b = second.fit_transform(X)
+    c = TSNE(perplexity=30, random_seed=8).fit_transform(X)
+    assert np.array_equal(a, b)
+    assert first.kl_divergence_ == second.kl_divergence_
+    assert not np.array_equal(a, c)
+
+
+def test_strict_with_initial_layout():
+    # Without a seed, strict=True makes runs from the same layout identical.
+    X, _ = _digits()
+    start = np.asfortranarray(
+        1e-4 * np.random.RandomState(0).standard_normal((X.shape[0], 2)),
+        dtype=np.float32)
+    a = TSNE(perplexity=30, strict=True).fit_transform(X, start.copy(order="F"))
+    b = TSNE(perplexity=30, strict=True).fit_transform(X, start.copy(order="F"))
+    assert np.array_equal(a, b)
+
+
+def test_strict_off_with_seed():
+    # strict=False keeps the faster kernels; the result must still be good.
+    _check_digits(_digits_metrics(TSNE(perplexity=30, random_seed=0,
+                                       strict=False).fit_transform(_digits()[0])))
+
+
+def _reference_p(X, num_neighbors, perplexity):
+    # P as tsnecuda computes it, exactly: Gaussian conditionals over the
+    # num_neighbors - 1 nearest other points, symmetrized.
+    n = X.shape[0]
+    d2 = ((X[:, None, :].astype(np.float64) - X[None, :, :]) ** 2).sum(-1)
+    P = np.zeros((n, n))
+    for i in range(n):
+        neighbors = np.argsort(d2[i])[:num_neighbors]
+        neighbors = neighbors[neighbors != i][:num_neighbors - 1]
+        d = d2[i, neighbors] / d2[i, neighbors].max()
+        lo, hi, beta = 0.0, np.inf, 1.0
+        for _ in range(200):
+            p = np.exp(-beta * d)
+            p /= p.sum()
+            entropy = -(p * np.log(np.maximum(p, 1e-300))).sum()
+            if abs(entropy - np.log(perplexity)) < 1e-10:
+                break
+            if entropy > np.log(perplexity):
+                lo, beta = beta, beta * 2 if hi == np.inf else (beta + hi) / 2
+            else:
+                hi, beta = beta, (beta + lo) / 2
+        P[i, neighbors] = p
+    return (P + P.T) / (2 * n)
+
+
+def test_kl_divergence():
+    # #75: kl_divergence_ is KL(P || Q) of the returned embedding. Q's
+    # normalization comes from the FFT approximation, so allow 2%.
+    X, _ = make_blobs(n_samples=1500, n_features=20, centers=6,
+                      cluster_std=3.0, random_state=1)
+    X = X.astype(np.float32)
+    model = TSNE(num_neighbors=32, perplexity=10, random_seed=0,
+                 perplexity_epsilon=1e-5)
+    Y = model.fit_transform(X).astype(np.float64)
+    P = _reference_p(X, 32, 10)
+    W = 1.0 / (1.0 + ((Y[:, None, :] - Y[None, :, :]) ** 2).sum(-1))
+    np.fill_diagonal(W, 0.0)
+    Q = W / W.sum()
+    nonzero = P > 0
+    exact = (P[nonzero] * np.log(P[nonzero] / Q[nonzero])).sum()
+    assert model.kl_divergence_ == pytest.approx(exact, rel=0.02)
+
+
+def test_full_symmetric_p():
+    # #138: both points of a one-way neighbor pair attract each other. With
+    # only one of them pulled (3.0 to 4.2), digits reached a KL divergence of
+    # about 1.30 with these settings and broke into tight islands.
+    X, _ = _digits()
+    model = TSNE(perplexity=50, num_neighbors=32, random_seed=0)
+    with pytest.warns(UserWarning, match="cannot be reached"):
+        model.fit_transform(X)
+    assert model.kl_divergence_ < 1.2
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_symmetric_off(strict):
+    # symmetric=False pulls only one point of a one-way pair, as in 3.0 to
+    # 4.2: still a usable embedding, but a higher KL divergence than the
+    # default on the same start.
+    X, _ = _digits()
+    off = TSNE(perplexity=30, random_seed=0, strict=strict, symmetric=False)
+    Y = off.fit_transform(X)
+    _check_digits(_digits_metrics(Y))
+    on = TSNE(perplexity=30, random_seed=0, strict=strict)
+    on.fit_transform(X)
+    assert on.kl_divergence_ < off.kl_divergence_
+    if strict:
+        again = TSNE(perplexity=30, random_seed=0, strict=True, symmetric=False)
+        assert np.array_equal(again.fit_transform(X), Y)
+
+
+def test_perplexity_warning():
+    X, _ = _digits()
+    with pytest.warns(UserWarning, match="cannot be reached"):
+        TSNE(perplexity=40, num_neighbors=32, n_iter=10).fit_transform(X)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        TSNE(perplexity=10, num_neighbors=32, n_iter=10).fit_transform(X)
+
+
+def test_snapshots():
+    X, _ = _digits()
+    snapshots = TSNE(perplexity=30, random_seed=3, return_style="snapshots",
+                     num_snapshots=5).fit_transform(X)
+    assert snapshots.shape == (5, X.shape[0], 2)
+    assert np.isfinite(snapshots).all()
+    # The last snapshot is the embedding a normal run returns.
+    final = TSNE(perplexity=30, random_seed=3).fit_transform(X)
+    assert np.array_equal(snapshots[-1], final)
+    with pytest.raises(ValueError):
+        TSNE(return_style="snapshots", num_snapshots=1)
+
+
+def test_errors_raise():
+    # Errors raise RuntimeError instead of ending the process (#124, #132).
+    X, _ = _digits()
+    with pytest.raises(RuntimeError, match="device 99"):
+        TSNE(device=99).fit_transform(X)
+    with pytest.raises(ValueError):
+        TSNE(random_seed=-1)
+    assert np.isfinite(TSNE(perplexity=30).fit_transform(X)).all()
 
 
 @pytest.mark.parametrize("n_samples,n_features,num_neighbors", [

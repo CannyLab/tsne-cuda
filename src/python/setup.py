@@ -13,12 +13,11 @@ cmdclass = {}
 distclass = Distribution
 if os.environ.get('TSNECUDA_PIP_WHEEL') == '1':
     # The pip wheel (built with -DTSNECUDA_PIP_WHEEL=ON) links FAISS, BLAS and
-    # the CUDA runtime into libtsnecuda, and takes cuBLAS, cuFFT and cuSPARSE
-    # for CUDA 13 from NVIDIA's pip packages.
+    # the CUDA runtime into libtsnecuda, and takes cuBLAS and cuFFT for CUDA 13
+    # from NVIDIA's pip packages.
     install_requires += [
         'nvidia-cublas>=13.0,<14',
         'nvidia-cufft>=12.0,<13',
-        'nvidia-cusparse>=12.6,<13',
     ]
     try:
         from setuptools.command.bdist_wheel import bdist_wheel

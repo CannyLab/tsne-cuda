@@ -36,10 +36,7 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
 
     // Check the validity of the options file
     if (!opt.validate())
-    {
-        std::cout << "E: Invalid options file. Terminating." << std::endl;
-        return;
-    }
+        throw tsnecuda::Error("Invalid options: no points, or fewer than 2 snapshots with return_style='snapshots'.");
 
     START_IL_TIMER();
 
@@ -53,8 +50,6 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
     // TODO: Allow for multi-stream on the computation, since we can overlap portions of our computation to be quicker.
     cublasHandle_t dense_handle;
     CublasSafeCall(cublasCreate(&dense_handle));
-    cusparseHandle_t sparse_handle;
-    CusparseSafeCall(cusparseCreate(&sparse_handle));
 
     // TODO: Pre-allocate device memory, and look for the ability to reuse in our code
 
@@ -62,19 +57,16 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
     // TODO: Add new GPUs to the gpu_opt, and tune for that.
     const int num_blocks = gpu_opt.sm_count;
 
-    // Construct sparse matrix descriptor
-    cusparseMatDescr_t sparse_matrix_descriptor;
-    cusparseCreateMatDescr(&sparse_matrix_descriptor);
-    cusparseSetMatType(sparse_matrix_descriptor, CUSPARSE_MATRIX_TYPE_GENERAL);
-    cusparseSetMatIndexBase(sparse_matrix_descriptor, CUSPARSE_INDEX_BASE_ZERO);
 
     // Setup some return information if we're working on snapshots
     // TODO: Add compile flag to remove snapshotting for timing parity
+    // return_data holds num_snapshots embeddings: num_snapshots - 1 taken
+    // every snap_interval steps from step 0, then the final one.
     int snap_num = 0;
     int snap_interval = 1;
     if (opt.return_style == tsnecuda::RETURN_STYLE::SNAPSHOT)
     {
-        snap_interval = opt.iterations / (opt.num_snapshots - 1);
+        snap_interval = std::max(1, opt.iterations / (opt.num_snapshots - 1));
     }
 
     // Get constants from options
@@ -150,7 +142,14 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
 
     // Symmetrize the pij matrix
     thrust::device_vector<float> pij_device(num_points * num_neighbors);
-    tsnecuda::util::SymmetrizeMatrixV2(pij_device, pij_non_symmetric_device, pij_indices_device, num_points, num_neighbors);
+    thrust::device_vector<uint8_t> pij_kl_weights_device(num_points * num_neighbors);
+    tsnecuda::util::SymmetrizeMatrixV2(pij_device, pij_kl_weights_device, pij_non_symmetric_device,
+                                       pij_indices_device, num_points, num_neighbors);
+    // For applying one-way entries to their other point in strict mode
+    tsnecuda::OneWayEntries one_way;
+    if (opt.strict && opt.symmetric)
+        tsnecuda::BuildOneWayEntries(one_way, pij_device, pij_indices_device, pij_kl_weights_device,
+                                     num_points, num_neighbors);
 
     // Clean up memory
     pij_non_symmetric_device.clear();
@@ -211,8 +210,7 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
         }
         else
         {
-            std::cerr << "E: Invalid initialization. Initialization points are null." << std::endl;
-            exit(1);
+            throw tsnecuda::Error("Invalid initialization: the initial points are null.");
         }
     }
     else if (opt.initialization == tsnecuda::TSNE_INIT::VECTOR)
@@ -224,14 +222,12 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
         }
         else
         {
-            std::cerr << "E: Invalid initialization. Initialization points are null." << std::endl;
-            exit(1);
+            throw tsnecuda::Error("Invalid initialization: the initial points are null.");
         }
     }
     else
     { // Invalid initialization
-        std::cerr << "E: Invalid initialization type specified." << std::endl;
-        exit(1);
+        throw tsnecuda::Error("Invalid initialization type.");
     }
 
     END_IL_TIMER(_time_init_low_dim);
@@ -280,14 +276,10 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
     thrust::device_vector<float> y_interpolated_values_device(N * n_interpolation_points);
     thrust::device_vector<float> potentialsQij_device(N * n_terms);
     thrust::device_vector<float> w_coefficients_device(total_interpolation_points * n_terms);
-    thrust::device_vector<float> all_interpolated_values_device(
-        n_terms * n_interpolation_points * n_interpolation_points * N);
-    thrust::device_vector<float> output_values(
-        n_terms * n_interpolation_points * n_interpolation_points * N);
-    thrust::device_vector<int> all_interpolated_indices(
-        n_terms * n_interpolation_points * n_interpolation_points * N);
-    thrust::device_vector<int> output_indices(
-        n_terms * n_interpolation_points * n_interpolation_points * N);
+    // For sorting the points by box in NbodyFFT2D's strict mode
+    thrust::device_vector<int> box_keys_device(opt.strict ? N : 0);
+    thrust::device_vector<int> points_by_box_device(opt.strict ? N : 0);
+    thrust::device_vector<int> box_start_device(opt.strict ? n_total_boxes + 1 : 0);
     thrust::device_vector<float> chargesQij_device(N * n_terms);
     thrust::device_vector<float> box_lower_bounds_device(2 * n_total_boxes);
     thrust::device_vector<float> box_upper_bounds_device(2 * n_total_boxes);
@@ -398,28 +390,11 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
     }
 
     END_IL_TIMER(_time_init_fft);
-    // Support for infinite iteration
-    for (size_t step = 0; step != opt.iterations; step++)
+
+    // Computes the repulsive forces for the current points and returns the
+    // normalization Z = sum over i != j of 1 / (1 + |y_i - y_j|^2).
+    auto compute_repulsive_forces = [&]() -> float
     {
-
-        START_IL_TIMER();
-        // TODO: We might be able to write a kernel which does this more efficiently. It probably doesn't require much
-        // TODO: but it could be done.
-        // Zero the FFT accumulation buffers. cudaMemsetAsync is used instead of
-        // thrust::fill so this does not force a host<->device synchronization
-        // every iteration (the buffers are consumed later on the same stream).
-        cudaMemsetAsync(thrust::raw_pointer_cast(w_coefficients_device.data()), 0,
-                        w_coefficients_device.size() * sizeof(float));
-        cudaMemsetAsync(thrust::raw_pointer_cast(potentialsQij_device.data()), 0,
-                        potentialsQij_device.size() * sizeof(float));
-        // Setup learning rate schedule
-        if (step == opt.force_magnify_iters)
-        {
-            momentum = opt.post_exaggeration_momentum;
-            attr_exaggeration = 1.0f;
-        }
-        END_IL_TIMER(_time_other);
-
         // Prepare the terms that we'll use to compute the sum i.e. the repulsive forces
         START_IL_TIMER();
         tsnecuda::ComputeChargesQij(gpu_opt, chargesQij_device, points_device, num_points, n_terms);
@@ -453,9 +428,9 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
             fft_input, fft_w_coefficients, fft_output,
             point_box_idx_device, x_in_box_device, y_in_box_device, points_device,
             box_lower_bounds_device, y_tilde_spacings_device, denominator_device, y_tilde_values,
-            all_interpolated_values_device, output_values, all_interpolated_indices,
-            output_indices, w_coefficients_device, chargesQij_device, x_interpolated_values_device,
-            y_interpolated_values_device, potentialsQij_device);
+            box_keys_device, points_by_box_device, box_start_device,
+            w_coefficients_device, chargesQij_device, x_interpolated_values_device,
+            y_interpolated_values_device, potentialsQij_device, opt.strict);
 
         END_IL_TIMER(_time_nbodyfft);
         START_IL_TIMER();
@@ -464,11 +439,38 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
         // TODO: default streams of the code in both of these methods
         // TODO: See: https://stackoverflow.com/questions/24368197/getting-cuda-thrust-to-use-a-cuda-stream-of-your-choice
         // Make the negative term, or F_rep in the equation 3 of the paper
-        normalization = tsnecuda::ComputeRepulsiveForces(
+        const float z = tsnecuda::ComputeRepulsiveForces(
             gpu_opt, repulsive_forces_device, normalization_vec_device, points_device,
             potentialsQij_device, num_points, n_terms);
 
         END_IL_TIMER(_time_norm);
+        return z;
+    };
+
+    float kl_divergence = 0.0f;
+
+    // Support for infinite iteration
+    for (size_t step = 0; step != opt.iterations; step++)
+    {
+        START_IL_TIMER();
+        // Setup learning rate schedule
+        if (step == opt.force_magnify_iters)
+        {
+            momentum = opt.post_exaggeration_momentum;
+            attr_exaggeration = 1.0f;
+        }
+        END_IL_TIMER(_time_other);
+
+        normalization = compute_repulsive_forces();
+
+        // Printed with the gradient norm below. It needs the points before
+        // this step moves them.
+        const bool print_step = opt.verbosity >= 1 && step % opt.print_interval == 0;
+        if (print_step)
+            kl_divergence = tsnecuda::ComputeKlDivergence(
+                pij_device, pij_indices_device, pij_kl_weights_device, points_device,
+                normalization, num_points, num_neighbors);
+
         START_IL_TIMER();
 
         // Calculate Attractive Forces
@@ -489,11 +491,15 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
                                             attractive_forces_device,
                                             pij_device,
                                             pij_indices_device,
+                                            pij_kl_weights_device,
                                             pij_workspace_device,
                                             points_device,
                                             ones_device,
                                             num_points,
-                                            num_neighbors);
+                                            num_neighbors,
+                                            opt.strict,
+                                            opt.symmetric,
+                                            one_way);
 
         END_IL_TIMER(_time_attr);
         START_IL_TIMER();
@@ -536,9 +542,10 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
             break;
         }
 
-        if (opt.verbosity >= 1 && step % opt.print_interval == 0)
+        if (print_step)
         {
-            std::cout << "[Step " << step << "] Avg. Gradient Norm: " << grad_norm << std::endl;
+            std::cout << "[Step " << step << "] Avg. Gradient Norm: " << grad_norm
+                      << " KL Divergence: " << kl_divergence << std::endl;
         }
 
         END_IL_TIMER(_time_apply_forces);
@@ -570,7 +577,8 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
         }
 
         // Handle snapshoting
-        if (opt.return_style == tsnecuda::RETURN_STYLE::SNAPSHOT && step % snap_interval == 0 && opt.return_data != nullptr)
+        if (opt.return_style == tsnecuda::RETURN_STYLE::SNAPSHOT && step % snap_interval == 0 &&
+            snap_num < opt.num_snapshots - 1 && opt.return_data != nullptr)
         {
             thrust::copy(points_device.begin(),
                          points_device.end(),
@@ -578,6 +586,15 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
             snap_num += 1;
         }
     } // End for loop
+
+    // The KL divergence of the embedding that is returned. The last step
+    // moved the points, so compute Z for them again.
+    const float final_normalization = compute_repulsive_forces();
+    opt.kl_divergence = tsnecuda::ComputeKlDivergence(
+        pij_device, pij_indices_device, pij_kl_weights_device, points_device,
+        final_normalization, num_points, num_neighbors);
+    if (opt.verbosity >= 1)
+        std::cout << "KL Divergence: " << opt.kl_divergence << std::endl;
 
     CufftSafeCall(cufftDestroy(plan_kernel_tilde));
     CufftSafeCall(cufftDestroy(plan_dft));
@@ -613,10 +630,12 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
         thrust::copy(points_device.begin(), points_device.end(), opt.return_data);
     }
 
-    // Handle snapshoting
+    // Handle snapshoting: the final embedding fills the remaining snapshots
+    // (more than one if min_gradient_norm stopped the run early).
     if (opt.return_style == tsnecuda::RETURN_STYLE::SNAPSHOT && opt.return_data != nullptr)
     {
-        thrust::copy(points_device.begin(), points_device.end(), snap_num * opt.num_points * 2 + opt.return_data);
+        for (; snap_num < opt.num_snapshots; snap_num++)
+            thrust::copy(points_device.begin(), points_device.end(), snap_num * opt.num_points * 2 + opt.return_data);
     }
 
     // Return some final values

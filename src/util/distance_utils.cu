@@ -8,6 +8,7 @@
  */
 
 #include "include/util/distance_utils.h"
+#include <algorithm>
 #include <chrono>
 #include <future>
 
@@ -104,7 +105,17 @@ void tsnecuda::util::KNearestNeighbors(tsnecuda::GpuOptions &gpu_opt,
 
         search_index->train(num_points, points);
         search_index->add(num_points, points);
-        search_index->search(num_points, points, num_near_neighbors, distances, indices);
+        // Search in batches. FAISS's IVF search takes temporary GPU memory
+        // for all of its queries at once, num_near_neighbors * nprobe * 8
+        // bytes each: 14.7 GB for a million points with 92 neighbors.
+        const int64_t bytes_per_query = static_cast<int64_t>(num_near_neighbors) * kNumCellsToProbe * 8;
+        const int64_t batch_size = std::max<int64_t>(1, (static_cast<int64_t>(256) << 20) / bytes_per_query);
+        for (int64_t start = 0; start < num_points; start += batch_size)
+        {
+            const int64_t count = std::min<int64_t>(batch_size, num_points - start);
+            search_index->search(count, points + start * num_dims, num_near_neighbors,
+                                 distances + start * num_near_neighbors, indices + start * num_near_neighbors);
+        }
 
         delete search_index;
     }

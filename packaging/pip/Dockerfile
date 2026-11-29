@@ -14,7 +14,7 @@ RUN dnf config-manager --add-repo \
         https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo && \
     dnf install -y cuda-nvcc-13-0 cuda-cudart-devel-13-0 cuda-cccl-13-0 \
         cuda-profiler-api-13-0 libcublas-devel-13-0 libcufft-devel-13-0 \
-        libcurand-devel-13-0 libcusparse-devel-13-0 && \
+        libcurand-devel-13-0 && \
     dnf clean all
 ENV PATH=/usr/local/cuda-13.0/bin:/opt/python/cp312-cp312/bin:${PATH} \
     CUDA_HOME=/usr/local/cuda-13.0

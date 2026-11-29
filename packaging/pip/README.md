@@ -6,9 +6,9 @@ loaded with ctypes rather than as a Python extension, so one wheel serves every
 Python 3 version.
 
 Each wheel links FAISS, OpenBLAS and the CUDA runtime into `libtsnecuda`
-statically (CMake option `TSNECUDA_PIP_WHEEL`). cuBLAS, cuFFT and cuSPARSE come
-from NVIDIA's pip packages (`nvidia-cublas`, `nvidia-cufft`, `nvidia-cusparse`),
-which install them under `site-packages/nvidia/cu13`. On Linux the library's
+statically (CMake option `TSNECUDA_PIP_WHEEL`). cuBLAS and cuFFT come from
+NVIDIA's pip packages (`nvidia-cublas`, `nvidia-cufft`), which install them
+under `site-packages/nvidia/cu13`. On Linux the library's
 RPATH points there; on Windows, and on Linux when the NVIDIA packages are in a
 different site-packages, `tsnecuda/TSNE.py` finds them before loading the
 library.

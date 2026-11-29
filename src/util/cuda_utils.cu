@@ -43,16 +43,11 @@ __host__ __device__ int iDivUp(int a, int b){ return ((a % b) != 0) ? (a / b + 1
 /* CUDA ERROR CHECK */
 /********************/
 // --- Credit to http://stackoverflow.com/questions/14038589/what-is-the-canonical-way-to-check-for-errors-using-the-cuda-runtime-api
-void gpuAssert(cudaError_t code, const char *file, int line, bool abort = true)
+void GpuErrorCheck(cudaError_t code)
 {
 	if (code != cudaSuccess)
-	{
-		fprintf(stderr, "GPUassert: %s %s %d\n", cudaGetErrorString(code), file, line);
-		if (abort) { exit(code); }
-	}
+		throw tsnecuda::Error(std::string("CUDA error: ") + cudaGetErrorString(code));
 }
-
-extern "C" void GpuErrorCheck(cudaError_t ans) { gpuAssert((ans), __FILE__, __LINE__); }
 
 /*************************/
 /* CUBLAS ERROR CHECKING */
@@ -95,69 +90,11 @@ static const char *_cublasGetErrorEnum(cublasStatus_t error)
 	return "<unknown>";
 }
 
-inline void __CublasSafeCall(cublasStatus_t err, const char *file, const int line)
+void CublasSafeCall(cublasStatus_t err)
 {
-	if (CUBLAS_STATUS_SUCCESS != err) {
-		fprintf(stderr, "CUBLAS error in file '%s', line %d, error: %s\nterminating!\n", __FILE__, __LINE__, \
-			_cublasGetErrorEnum(err)); \
-			assert(0); \
-	}
+	if (CUBLAS_STATUS_SUCCESS != err)
+		throw tsnecuda::Error(std::string("cuBLAS error: ") + _cublasGetErrorEnum(err));
 }
-
-extern "C" void CublasSafeCall(cublasStatus_t err) { __CublasSafeCall(err, __FILE__, __LINE__); }
-
-/***************************/
-/* CUSPARSE ERROR CHECKING */
-/***************************/
-static const char *_cusparseGetErrorEnum(cusparseStatus_t error)
-{
-	switch (error)
-	{
-
-	case CUSPARSE_STATUS_SUCCESS:
-		return "CUSPARSE_STATUS_SUCCESS";
-
-	case CUSPARSE_STATUS_NOT_INITIALIZED:
-		return "CUSPARSE_STATUS_NOT_INITIALIZED";
-
-	case CUSPARSE_STATUS_ALLOC_FAILED:
-		return "CUSPARSE_STATUS_ALLOC_FAILED";
-
-	case CUSPARSE_STATUS_INVALID_VALUE:
-		return "CUSPARSE_STATUS_INVALID_VALUE";
-
-	case CUSPARSE_STATUS_ARCH_MISMATCH:
-		return "CUSPARSE_STATUS_ARCH_MISMATCH";
-
-	case CUSPARSE_STATUS_MAPPING_ERROR:
-		return "CUSPARSE_STATUS_MAPPING_ERROR";
-
-	case CUSPARSE_STATUS_EXECUTION_FAILED:
-		return "CUSPARSE_STATUS_EXECUTION_FAILED";
-
-	case CUSPARSE_STATUS_INTERNAL_ERROR:
-		return "CUSPARSE_STATUS_INTERNAL_ERROR";
-
-	case CUSPARSE_STATUS_MATRIX_TYPE_NOT_SUPPORTED:
-		return "CUSPARSE_STATUS_MATRIX_TYPE_NOT_SUPPORTED";
-
-	case CUSPARSE_STATUS_ZERO_PIVOT:
-		return "CUSPARSE_STATUS_ZERO_PIVOT";
-	}
-
-	return "<unknown>";
-}
-
-inline void __CusparseSafeCall(cusparseStatus_t err, const char *file, const int line)
-{
-	if (CUSPARSE_STATUS_SUCCESS != err) {
-		fprintf(stderr, "CUSPARSE error in file '%s', line %d, error %s\nterminating!\n", __FILE__, __LINE__, \
-			_cusparseGetErrorEnum(err)); \
-			assert(0); \
-	}
-}
-
-extern "C" void CusparseSafeCall(cusparseStatus_t err) { __CusparseSafeCall(err, __FILE__, __LINE__); }
 
 /************************/
 /* CUFFT ERROR CHECKING */
@@ -232,20 +169,11 @@ static const char *_cufftGetErrorEnum(cufftResult error)
     }
 }
 
-inline void __cufftSafeCall(cufftResult err, const char *file, const int line)
+void CufftSafeCall(cufftResult err)
 {
-    if( CUFFT_SUCCESS != err) {
-		fprintf(stderr,
-                "CUFFT error in file '%s', line %d, error %s\nterminating!\n",
-                __FILE__,
-                __LINE__,
-				_cufftGetErrorEnum(err));
-		cudaDeviceReset();
-        assert(0);
-    }
+	if (CUFFT_SUCCESS != err)
+		throw tsnecuda::Error(std::string("cuFFT error: ") + _cufftGetErrorEnum(err));
 }
-
-extern "C" void CufftSafeCall(cufftResult err) { __cufftSafeCall(err, __FILE__, __LINE__); }
 
 
 /// END OF CUDA UTILITIES

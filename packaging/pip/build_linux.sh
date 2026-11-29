@@ -30,7 +30,6 @@ auditwheel repair /tmp/dist/tsnecuda-*.whl -w /out \
     --exclude libcuda.so.1 \
     --exclude libcublas.so.13 \
     --exclude libcublasLt.so.13 \
-    --exclude libcufft.so.12 \
-    --exclude libcusparse.so.12
+    --exclude libcufft.so.12
 auditwheel show /out/tsnecuda-*.whl
 ls -l /out

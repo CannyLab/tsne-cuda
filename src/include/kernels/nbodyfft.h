@@ -51,15 +51,17 @@ void NbodyFFT2D(
     thrust::device_vector<float> &y_tilde_spacings_device,
     thrust::device_vector<float> &denominator_device,
     thrust::device_vector<float> &y_tilde_values,
-    thrust::device_vector<float> &all_interpolated_values_device,
-    thrust::device_vector<float> &output_values,
-    thrust::device_vector<int> &all_interpolated_indices,
-    thrust::device_vector<int> &output_indices,
+    // Used only when strict is set; they can be empty otherwise.
+    thrust::device_vector<int> &box_keys_device,
+    thrust::device_vector<int> &points_by_box_device,
+    thrust::device_vector<int> &box_start_device,
     thrust::device_vector<float> &w_coefficients_device,
     thrust::device_vector<float> &chargesQij_device,
     thrust::device_vector<float> &x_interpolated_values_device,
     thrust::device_vector<float> &y_interpolated_values_device,
-    thrust::device_vector<float> &potentialsQij_device);
+    thrust::device_vector<float> &potentialsQij_device,
+    // Accumulate in a fixed order, so the result is the same on every run.
+    const bool strict);
 
 } // namespace tsnecuda
 

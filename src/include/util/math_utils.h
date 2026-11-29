@@ -98,8 +98,12 @@ namespace tsnecuda
         //                       const int num_points,
         //                       const int num_neighbors);
 
-        // V2 Symmetrization
+        // V2 Symmetrization. Row i of pij_symmetrized holds P_ij for each
+        // neighbor j of i. pij_kl_weights gets the weight of each entry in the
+        // KL divergence (see ComputeKlDivergence): 2 for a one-way entry, where
+        // i is not also a neighbor of j, so row j has no entry for P_ji = P_ij.
         void SymmetrizeMatrixV2(thrust::device_vector<float> &pij_symmetrized,
+                                thrust::device_vector<uint8_t> &pij_kl_weights,
                                 thrust::device_vector<float> &pij_unsymmetrized,
                                 thrust::device_vector<int32_t> &pij_indices,
                                 const int num_points,

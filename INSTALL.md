@@ -12,7 +12,7 @@ pip install tsnecuda
 
 The wheels on PyPI are for Linux (x86_64, glibc 2.28 or newer: RHEL 8, Ubuntu 20.04, Debian 10 and later) and Windows (x86_64), and one wheel works with every Python 3 version. They need an NVIDIA GPU from the Turing generation or newer (compute capability 7.5 and up: RTX 20 series, T4 and later) and an NVIDIA driver from release 580 or newer, which `nvidia-smi` shows.
 
-FAISS is built into the wheel, and pip installs cuBLAS, cuFFT and cuSPARSE from NVIDIA's CUDA 13 packages (`nvidia-cublas`, `nvidia-cufft` and `nvidia-cusparse`, about 1 GB, shared with PyTorch's CUDA 13 builds). No conda environment, CUDA toolkit or `LD_LIBRARY_PATH` setting is needed.
+FAISS is built into the wheel, and pip installs cuBLAS and cuFFT from NVIDIA's CUDA 13 packages (`nvidia-cublas` and `nvidia-cufft`, about 700 MB to download, shared with PyTorch's CUDA 13 builds). No conda environment, CUDA toolkit or `LD_LIBRARY_PATH` setting is needed.
 
 The wheels carry native code for Turing to Blackwell (sm_75 to sm_120) and PTX for compute_120, so newer GPUs compile the kernels on first use.
 
@@ -82,7 +82,7 @@ Using multiple threads may throw errors in the compilation due to nonexistent fi
 
 On Windows, nvcc uses MSVC (`cl.exe`) as its host compiler, so you need Visual Studio 2022 or the Build Tools for Visual Studio 2022 with the "Desktop development with C++" workload. The simplest way to get FAISS and the CUDA libraries is from conda-forge. Run these commands in an "x64 Native Tools Command Prompt for VS 2022" so that `cl.exe` is on `PATH`:
 ```
-conda create -n tsnecuda-build -c conda-forge python=3.12 cmake ninja "libfaiss=*=*_cuda" cuda-nvcc cuda-cudart-dev libcublas-dev libcufft-dev libcusparse-dev
+conda create -n tsnecuda-build -c conda-forge python=3.12 cmake ninja "libfaiss=*=*_cuda" cuda-nvcc cuda-cudart-dev libcublas-dev libcufft-dev
 conda activate tsnecuda-build
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
   -DCMAKE_PREFIX_PATH="%CONDA_PREFIX%\Library" ^

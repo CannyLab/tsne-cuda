@@ -10,6 +10,7 @@
 #define cudaErrorInvalidConfiguration hipErrorInvalidConfiguration
 #define cudaError_t hipError_t
 #define cudaFree hipFree
+#define cudaGetDeviceCount hipGetDeviceCount
 #define cudaGetDeviceProperties hipGetDeviceProperties
 #define cudaGetErrorString hipGetErrorString
 #define cudaGetLastError hipGetLastError
