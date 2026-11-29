@@ -111,7 +111,7 @@ class TSNE(object):
 
     def __init__(self,
                  n_components=2,
-                 perplexity=50.0,
+                 perplexity=30.0,
                  early_exaggeration=12.0,
                  learning_rate=200.0,
                  num_neighbors=32,
@@ -152,6 +152,13 @@ class TSNE(object):
         the same starting layout give the same embedding. The default, None,
         turns it on when random_seed is set. Without it, the GPU adds forces
         in whatever order its threads run, which can be faster.
+
+        perplexity: the effective number of neighbors each point's
+        similarities spread over. It has to be below num_neighbors - 1 (the
+        first neighbor is the point itself); a perplexity of about a third of
+        num_neighbors gives each point's similarities room to fall off. The
+        default changed from 50 to 30 in 4.2.1: with the default 32
+        neighbors, 50 could not be reached.
 
         After fit_transform, kl_divergence_ holds the KL divergence of the
         embedding, as in sklearn.manifold.TSNE.

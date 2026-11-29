@@ -65,7 +65,7 @@ namespace tsnecuda
         /*NECESSARY*/ int num_dims = 0;
 
         // Algorithm options
-        float perplexity = 50.0f;
+        float perplexity = 30.0f;
         float learning_rate = 200.0f;
         float early_exaggeration = 12.0f;
         float magnitude_factor = 5.0f;
