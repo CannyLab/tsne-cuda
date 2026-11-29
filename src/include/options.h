@@ -89,6 +89,12 @@ namespace tsnecuda
         // starting layout give the same embedding. Off by default for speed.
         bool strict = false;
 
+        // Apply each one-way neighbor entry to both of its points, as in the
+        // symmetric P of t-SNE (#138). Off, only the point that has the other
+        // as a neighbor is pulled, as in 3.0 to 4.2: faster, but clusters can
+        // break into islands.
+        bool symmetric = true;
+
         // Initialization
         TSNE_INIT initialization = TSNE_INIT::GAUSSIAN;
         float *preinit_data = nullptr;

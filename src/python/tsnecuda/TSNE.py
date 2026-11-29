@@ -103,7 +103,7 @@ TsneConfig = namedtuple(
      'post_exaggeration_momentum', 'theta', 'epssq', 'min_gradient_norm', 'initialization_type',
      'preinit_data', 'dump_points', 'dump_file', 'dump_interval', 'use_interactive',
      'viz_server', 'viz_timeout', 'verbosity', 'print_interval', 'gpu_device', 'return_style',
-     'num_snapshots', 'distance_metric', 'strict', 'kl_divergence', 'error_message',
+     'num_snapshots', 'distance_metric', 'strict', 'symmetric', 'kl_divergence', 'error_message',
      'error_message_size'])
 
 
@@ -139,7 +139,8 @@ class TSNE(object):
                  print_interval=10,
                  device=0,
                  magnitude_factor=5,
-                 strict=None):
+                 strict=None,
+                 symmetric=True):
         """Initialization method for barnes hut T-SNE class.
 
         random_seed: an integer from 0 to 2**32 - 1, or None. With a seed,
@@ -160,8 +161,16 @@ class TSNE(object):
         default changed from 50 to 30 in 4.2.1: with the default 32
         neighbors, 50 could not be reached.
 
+        symmetric: whether each pair of neighbors pulls both of its points
+        together, as t-SNE defines it (the default). When point i has j among
+        its nearest neighbors but j does not have i, symmetric=False pulls
+        only i toward j, as tsnecuda 3.0 to 4.2 did. That is faster (about 10%
+        on a million points), but clusters can break into islands (#138).
+
         After fit_transform, kl_divergence_ holds the KL divergence of the
-        embedding, as in sklearn.manifold.TSNE.
+        embedding, as in sklearn.manifold.TSNE. It is measured against the
+        symmetric P whether or not symmetric is set, so the two can be
+        compared.
         """
 
         # Initialize the variables
@@ -202,6 +211,7 @@ class TSNE(object):
             N.random.RandomState(random_seed)  # Raises if the seed is invalid
         self.random_seed = random_seed
         self.strict = (random_seed is not None) if strict is None else bool(strict)
+        self.symmetric = bool(symmetric)
         self.kl_divergence_ = None
 
         # Initialize non-sklearn variables
@@ -284,6 +294,7 @@ class TSNE(object):
             num_snapshots=c_int,
             distance_metric=c_int,
             strict=c_bool,
+            symmetric=c_bool,
             kl_divergence=N.ctypeslib.ndpointer(
                 N.float32, ndim=1, flags='ALIGNED, C_CONTIGUOUS, WRITEABLE'),
             error_message=N.ctypeslib.ndpointer(
@@ -402,6 +413,7 @@ class TSNE(object):
             num_snapshots=c_int(self.num_snapshots),
             distance_metric=c_int(self.metric),
             strict=c_bool(self.strict),
+            symmetric=c_bool(self.symmetric),
             kl_divergence=self._kl_divergence,
             error_message=self._error_message,
             error_message_size=c_int(self._error_message.size),

@@ -147,7 +147,7 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
                                        pij_indices_device, num_points, num_neighbors);
     // For applying one-way entries to their other point in strict mode
     tsnecuda::OneWayEntries one_way;
-    if (opt.strict)
+    if (opt.strict && opt.symmetric)
         tsnecuda::BuildOneWayEntries(one_way, pij_device, pij_indices_device, pij_kl_weights_device,
                                      num_points, num_neighbors);
 
@@ -498,6 +498,7 @@ void tsnecuda::RunTsne(tsnecuda::Options &opt,
                                             num_points,
                                             num_neighbors,
                                             opt.strict,
+                                            opt.symmetric,
                                             one_way);
 
         END_IL_TIMER(_time_attr);

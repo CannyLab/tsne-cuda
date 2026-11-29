@@ -243,6 +243,23 @@ def test_full_symmetric_p():
     assert model.kl_divergence_ < 1.2
 
 
+@pytest.mark.parametrize("strict", [False, True])
+def test_symmetric_off(strict):
+    # symmetric=False pulls only one point of a one-way pair, as in 3.0 to
+    # 4.2: still a usable embedding, but a higher KL divergence than the
+    # default on the same start.
+    X, _ = _digits()
+    off = TSNE(perplexity=30, random_seed=0, strict=strict, symmetric=False)
+    Y = off.fit_transform(X)
+    _check_digits(_digits_metrics(Y))
+    on = TSNE(perplexity=30, random_seed=0, strict=strict)
+    on.fit_transform(X)
+    assert on.kl_divergence_ < off.kl_divergence_
+    if strict:
+        again = TSNE(perplexity=30, random_seed=0, strict=True, symmetric=False)
+        assert np.array_equal(again.fit_transform(X), Y)
+
+
 def test_perplexity_warning():
     X, _ = _digits()
     with pytest.warns(UserWarning, match="cannot be reached"):

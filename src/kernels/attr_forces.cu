@@ -355,6 +355,7 @@ void tsnecuda::ComputeAttractiveForcesV3(
     const int num_points,
     const int num_neighbors,
     const bool strict,
+    const bool symmetric,
     OneWayEntries &one_way)
 {
     // Step 1: Store the independent pij values  for x and y in the workspace.
@@ -373,11 +374,12 @@ void tsnecuda::ComputeAttractiveForcesV3(
         thrust::raw_pointer_cast(points_device.data()),                                     // points
         num_points,
         num_neighbors,
-        !strict);
+        symmetric && !strict);
     TSNE_MAYBE_SYNC();
 
+    // Built only in strict mode with symmetric on
     const int num_chunks = static_cast<int>(one_way.chunk_target.size());
-    if (strict && num_chunks > 0)
+    if (num_chunks > 0)
     {
         ComputeOneWayChunkForces<<<iDivUp(num_chunks, 256), 256>>>(
             thrust::raw_pointer_cast(one_way.chunk_forces.data()),
@@ -398,8 +400,8 @@ void tsnecuda::ComputeAttractiveForcesV3(
         thrust::raw_pointer_cast(attr_forces.data()),
         thrust::raw_pointer_cast(pij_workspace_device.data()),                              // Workspace X
         thrust::raw_pointer_cast(pij_workspace_device.data()) + num_points * num_neighbors, // Workspace Y
-        strict && num_chunks > 0 ? thrust::raw_pointer_cast(one_way.chunk_forces.data()) : nullptr,
-        strict && num_chunks > 0 ? thrust::raw_pointer_cast(one_way.target_chunk_start.data()) : nullptr,
+        num_chunks > 0 ? thrust::raw_pointer_cast(one_way.chunk_forces.data()) : nullptr,
+        num_chunks > 0 ? thrust::raw_pointer_cast(one_way.target_chunk_start.data()) : nullptr,
         num_chunks,
         num_points,
         num_neighbors);

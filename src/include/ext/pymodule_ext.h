@@ -50,6 +50,7 @@ extern "C"
                       int num_snapshots,
                       int distance_metric,
                       bool strict,
+                      bool symmetric,
                       float *kl_divergence,
                       char *error_message,
                       int error_message_size);

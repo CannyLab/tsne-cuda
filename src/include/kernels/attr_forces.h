@@ -49,7 +49,7 @@ void ComputeAttractiveForcesV2(
 // By default ComputeAttractiveForcesV3 adds it to point j with atomicAdd. In
 // strict mode it uses this structure, built once by BuildOneWayEntries, to
 // add it in a fixed order: the one-way entries grouped by j, in chunks of at
-// most kOneWayChunkSize entries.
+// most kOneWayChunkSize entries. With symmetric off, it is left out.
 struct OneWayEntries
 {
     thrust::device_vector<int> source;             // i of each entry, grouped by j
@@ -82,6 +82,7 @@ void ComputeAttractiveForcesV3(
     const int num_points,
     const int num_neighbors,
     const bool strict,
+    const bool symmetric,
     OneWayEntries &one_way);
 
 } // namespace tsnecuda
