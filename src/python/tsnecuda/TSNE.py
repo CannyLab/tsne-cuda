@@ -142,9 +142,9 @@ class TSNE(object):
 
         random_seed: an integer from 0 to 2**32 - 1, or None. With a seed,
         fit_transform starts from a random layout drawn from that seed, and
-        (with strict on) repeated runs on the same data, GPU model and
-        tsnecuda version give the same embedding. With None, the starting
-        layout is different on every run.
+        (with strict on) repeated runs give the same embedding for the same
+        data on the same GPU model, with the same tsnecuda and FAISS builds.
+        With None, the starting layout is different on every run.
 
         strict: whether to add up forces in a fixed order, so that runs from
         the same starting layout give the same embedding. The default, None,
