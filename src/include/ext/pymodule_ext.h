@@ -46,7 +46,9 @@ extern "C"
                        int gpu_device,
                        int return_style,
                        int num_snapshots,
-                       int distance_metric);
+                       int distance_metric,
+                       bool strict,
+                       float *kl_divergence);
 }
 
 #endif

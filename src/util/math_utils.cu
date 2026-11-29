@@ -268,6 +268,7 @@ void tsnecuda::util::Csr2Coo(tsnecuda::GpuOptions &gpu_opt,
 
 __global__ void syv2k(
     float *const __restrict__ pij,
+    uint8_t *const __restrict__ pij_kl_weights,
     const float *const __restrict__ pij_non_sym,
     const int *const __restrict__ pij_indices,
     const int num_points,
@@ -284,13 +285,24 @@ __global__ void syv2k(
     j = pij_indices[TID];
 
     pij_acc = pij_non_sym[TID];
+    bool mutual = false;
     jend = (j + 1) * num_neighbors;
     for (register int jidx = j * num_neighbors; jidx < jend; jidx++)
-        pij_acc += pij_indices[jidx] == i ? pij_non_sym[jidx] : 0.0f;
+    {
+        if (pij_indices[jidx] == i)
+        {
+            pij_acc += pij_non_sym[jidx];
+            mutual = true;
+        }
+    }
     pij[TID] = pij_acc / (2.0 * num_points);
+    // When i is not one of j's neighbors, row j has no entry for P_ji, which
+    // equals P_ij, so the KL divergence counts this entry twice.
+    pij_kl_weights[TID] = mutual ? 1 : 2;
 }
 
 void tsnecuda::util::SymmetrizeMatrixV2(thrust::device_vector<float> &pij_symmetrized,
+                                        thrust::device_vector<uint8_t> &pij_kl_weights,
                                         thrust::device_vector<float> &pij_unsymmetrized,
                                         thrust::device_vector<int32_t> &pij_indices,
                                         const int num_points,
@@ -300,6 +312,7 @@ void tsnecuda::util::SymmetrizeMatrixV2(thrust::device_vector<float> &pij_symmet
     const int num_blocks = iDivUp(num_points * num_neighbors, num_threads);
 
     syv2k<<<num_blocks, num_threads>>>(thrust::raw_pointer_cast(pij_symmetrized.data()),
+                                       thrust::raw_pointer_cast(pij_kl_weights.data()),
                                        thrust::raw_pointer_cast(pij_unsymmetrized.data()),
                                        thrust::raw_pointer_cast(pij_indices.data()),
                                        num_points, num_neighbors);

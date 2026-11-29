@@ -83,6 +83,10 @@ namespace tsnecuda
         // Distances
         faiss::MetricType distance_metric = faiss::METRIC_INNER_PRODUCT;
 
+        // Accumulate in a fixed order, so that runs with the same input and
+        // starting layout give the same embedding. Off by default for speed.
+        bool strict = false;
+
         // Initialization
         TSNE_INIT initialization = TSNE_INIT::GAUSSIAN;
         float *preinit_data = nullptr;
@@ -99,6 +103,7 @@ namespace tsnecuda
         // Editable by the tsne method
         float trained_norm = -1.0;
         bool trained = false;
+        float kl_divergence = 0.0f; // KL divergence of the returned embedding
 
         // Random information
         int random_seed = 0;

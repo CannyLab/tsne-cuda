@@ -102,7 +102,7 @@ TsneConfig = namedtuple(
      'post_exaggeration_momentum', 'theta', 'epssq', 'min_gradient_norm', 'initialization_type',
      'preinit_data', 'dump_points', 'dump_file', 'dump_interval', 'use_interactive',
      'viz_server', 'viz_timeout', 'verbosity', 'print_interval', 'gpu_device', 'return_style',
-     'num_snapshots', 'distance_metric'])
+     'num_snapshots', 'distance_metric', 'strict', 'kl_divergence'])
 
 
 class TSNE(object):
@@ -136,8 +136,23 @@ class TSNE(object):
                  dump_interval=1,
                  print_interval=10,
                  device=0,
-                 magnitude_factor=5):
+                 magnitude_factor=5,
+                 strict=None):
         """Initialization method for barnes hut T-SNE class.
+
+        random_seed: an integer from 0 to 2**32 - 1, or None. With a seed,
+        fit_transform starts from a random layout drawn from that seed, and
+        (with strict on) repeated runs on the same data, GPU model and
+        tsnecuda version give the same embedding. With None, the starting
+        layout is different on every run.
+
+        strict: whether to add up forces in a fixed order, so that runs from
+        the same starting layout give the same embedding. The default, None,
+        turns it on when random_seed is set. Without it, the GPU adds forces
+        in whatever order its threads run, which can be faster.
+
+        After fit_transform, kl_divergence_ holds the KL divergence of the
+        embedding, as in sklearn.manifold.TSNE.
         """
 
         # Initialize the variables
@@ -174,6 +189,11 @@ class TSNE(object):
         self.min_gradient_norm = float(min_grad_norm)
         self.init = init
         self.verbosity = int(verbose)
+        if random_seed is not None:
+            N.random.RandomState(random_seed)  # Raises if the seed is invalid
+        self.random_seed = random_seed
+        self.strict = (random_seed is not None) if strict is None else bool(strict)
+        self.kl_divergence_ = None
 
         # Initialize non-sklearn variables
         self.num_neighbors = int(num_neighbors)
@@ -249,6 +269,9 @@ class TSNE(object):
             return_style=c_int,
             num_snapshots=c_int,
             distance_metric=c_int,
+            strict=c_bool,
+            kl_divergence=N.ctypeslib.ndpointer(
+                N.float32, ndim=1, flags='ALIGNED, C_CONTIGUOUS, WRITEABLE'),
         )
 
         self._lib.pymodule_tsne.argtypes = list(tsne_argtypes)
@@ -270,7 +293,15 @@ class TSNE(object):
                                    'F_CONTIGUOUS', 'ALIGNED', 'WRITEABLE'])
 
         # Handle Initialization
-        if y is None:
+        if y is None and self.random_seed is not None:
+            # The same Gaussian start as the library's own (initialization
+            # type 1), drawn with NumPy's RandomState, whose stream does not
+            # change between NumPy versions or platforms.
+            self.initialization_type = 3
+            start = 1e-4 * N.random.RandomState(self.random_seed).standard_normal(
+                (X.shape[0], self.n_components))
+            self.preinit_data = N.require(start, N.float32, ['F_CONTIGUOUS', 'ALIGNED'])
+        elif y is None:
             self.initialization_type = 1
             self.preinit_data = N.require(N.zeros((1, 1)), N.float32, [
                                           'CONTIGUOUS', 'ALIGNED'])
@@ -285,9 +316,11 @@ class TSNE(object):
         self.viz_server_ = N.require(ord_string(self.viz_server), N.uint8, [
                                      'CONTIGUOUS', 'ALIGNED'])
 
+        self._kl_divergence = N.zeros(1, dtype=N.float32)
         tsne_args = self._construct_tsne_args(self.embedding, self.points)
 
         self._lib.pymodule_tsne(*tsne_args)
+        self.kl_divergence_ = float(self._kl_divergence[0])
         return self.embedding
 
     def _construct_tsne_args(self, result_array, input_array):
@@ -323,7 +356,9 @@ class TSNE(object):
             gpu_device=c_int(self.gpu_device),
             return_style=c_int(self.return_style),
             num_snapshots=c_int(self.num_snapshots),
-            distance_metric=c_int(self.metric)
+            distance_metric=c_int(self.metric),
+            strict=c_bool(self.strict),
+            kl_divergence=self._kl_divergence,
         )
 
         return tsne_args

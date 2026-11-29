@@ -33,7 +33,9 @@ void pymodule_tsne(float *result,
                    int gpu_device,
                    int return_style,
                    int num_snapshots,
-                   int distance_metric)
+                   int distance_metric,
+                   bool strict,
+                   float *kl_divergence)
 {
     // Extract the dimensions of the points array
     ssize_t num_points = dims[0];
@@ -62,6 +64,7 @@ void pymodule_tsne(float *result,
     opt.min_gradient_norm = min_gradient_norm;
     opt.verbosity = verbosity;
     opt.print_interval = print_interval;
+    opt.strict = strict;
 
     // Set distance metric
     opt.distance_metric = faiss::MetricType(distance_metric);
@@ -117,6 +120,8 @@ void pymodule_tsne(float *result,
 
     // Do the t-SNE
     tsnecuda::RunTsne(opt, gpu_opt);
+    if (kl_divergence != nullptr)
+        *kl_divergence = opt.kl_divergence;
 
     // Copy the data back from the GPU
     cudaDeviceSynchronize();
