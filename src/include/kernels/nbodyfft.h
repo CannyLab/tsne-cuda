@@ -49,10 +49,11 @@ public:
 
     // Writes the unnormalized repulsive forces sum_j q_ij^2 (y_i - y_j) of
     // the points (D x num_points: all of the first coordinates, then all of
-    // the second, ...) and returns Z = sum over i != j of q_ij, where
-    // q_ij = 1 / (1 + |y_i - y_j|^2).
-    float Compute(GpuOptions &gpu_opt, thrust::device_vector<float> &points,
-                  thrust::device_vector<float> &repulsive_forces);
+    // the second, ...), and Z = sum over i != j of q_ij, where
+    // q_ij = 1 / (1 + |y_i - y_j|^2), to z on the GPU. It waits for the GPU
+    // once, to size the grid.
+    void Compute(GpuOptions &gpu_opt, thrust::device_vector<float> &points,
+                 thrust::device_vector<float> &repulsive_forces, float *z);
 
     // Boxes per dimension in the last Compute.
     int boxes_per_dim() const { return n_boxes_; }
@@ -91,6 +92,8 @@ private:
     int n_boxes_ = 0;
     long long steps_ = 0;
     std::map<int, Plans> plans_;
+    tsnecuda::util::ThrustCachingAllocator allocator_;
+    thrust::device_vector<float> sum_partials_;
     // The grid size and node spacing the kernels' transforms are for
     int kernel_boxes_ = 0;
     float kernel_h_ = 0.0f;

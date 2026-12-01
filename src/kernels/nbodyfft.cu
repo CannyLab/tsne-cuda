@@ -23,6 +23,7 @@
 // slowest.
 
 #include "include/kernels/nbodyfft.h"
+#include "include/util/reduce_utils.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -377,8 +378,9 @@ __global__ void copy_from_fft_output(
     y_tilde[e + E * loc] = fft_output[e * fft_size + out] / scale;
 }
 
-// Each point's sum of q_ij (including q_ii = 1) and force, interpolated from
-// the nodes of its box. One thread per point and value, in a fixed order.
+// Each point's sum of q_ij over j != i (taking off q_ii = 1) and its force,
+// interpolated from the nodes of its box. One thread per point and value, in
+// a fixed order.
 template <int D>
 __global__ void interpolate_outputs(
     float *__restrict__ normalization,
@@ -403,7 +405,7 @@ __global__ void interpolate_outputs(
     for (int node = 0; node < kNodes; node++)
         sum += NodeWeight<D>(interpolated, i, node, N) * y_tilde[GridIndex<D>(box, node, n_boxes) * E + e];
     if (e == 0)
-        normalization[i] = sum;
+        normalization[i] = sum - 1.0f;
     else
         forces[(e - 1) * N + i] = sum;
 }
@@ -686,15 +688,15 @@ typename tsnecuda::FftRepulsion<D>::Plans &tsnecuda::FftRepulsion<D>::PlansFor(i
 }
 
 template <int D>
-float tsnecuda::FftRepulsion<D>::Compute(GpuOptions &gpu_opt, thrust::device_vector<float> &points,
-                                         thrust::device_vector<float> &repulsive_forces)
+void tsnecuda::FftRepulsion<D>::Compute(GpuOptions &gpu_opt, thrust::device_vector<float> &points,
+                                        thrust::device_vector<float> &repulsive_forces, float *z)
 {
     constexpr int E = kOutputs;
     const int N = num_points_;
     steps_++;
 
     // The grid covers the cube [min, min + n_boxes * box_width]^D.
-    auto minmax = thrust::minmax_element(points.begin(), points.end());
+    auto minmax = thrust::minmax_element(TSNE_THRUST_ASYNC(allocator_), points.begin(), points.end());
     const float min_coord = minmax.first[0];
     const float max_coord = minmax.second[0];
     const GridChoice choice = ChooseGrid(max_coord - min_coord);
@@ -748,10 +750,11 @@ float tsnecuda::FftRepulsion<D>::Compute(GpuOptions &gpu_opt, thrust::device_vec
     // b's points start, chunk_start_[b] its first chunk of at most
     // kChunkPoints points, and chunk_start_[n_total_boxes] the number of
     // chunks.
-    thrust::copy(point_box_idx_.begin(), point_box_idx_.end(), box_keys_.begin());
-    thrust::sequence(points_by_box_.begin(), points_by_box_.end());
-    thrust::stable_sort_by_key(box_keys_.begin(), box_keys_.end(), points_by_box_.begin());
-    thrust::lower_bound(box_keys_.begin(), box_keys_.end(),
+    thrust::copy(TSNE_THRUST_ASYNC(allocator_), point_box_idx_.begin(), point_box_idx_.end(), box_keys_.begin());
+    thrust::sequence(TSNE_THRUST_ASYNC(allocator_), points_by_box_.begin(), points_by_box_.end());
+    thrust::stable_sort_by_key(TSNE_THRUST_ASYNC(allocator_), box_keys_.begin(), box_keys_.end(),
+                               points_by_box_.begin());
+    thrust::lower_bound(TSNE_THRUST_ASYNC(allocator_), box_keys_.begin(), box_keys_.end(),
                         thrust::counting_iterator<int>(0),
                         thrust::counting_iterator<int>(static_cast<int>(n_total_boxes) + 1),
                         box_start_.begin());
@@ -759,7 +762,8 @@ float tsnecuda::FftRepulsion<D>::Compute(GpuOptions &gpu_opt, thrust::device_vec
     count_box_chunks<<<box_blocks, 256>>>(
         thrust::raw_pointer_cast(box_chunks_.data()), thrust::raw_pointer_cast(box_start_.data()),
         static_cast<int>(n_total_boxes));
-    thrust::exclusive_scan(box_chunks_.begin(), box_chunks_.begin() + n_total_boxes + 1, chunk_start_.begin());
+    thrust::exclusive_scan(TSNE_THRUST_ASYNC(allocator_), box_chunks_.begin(),
+                           box_chunks_.begin() + n_total_boxes + 1, chunk_start_.begin());
     write_chunks<<<box_blocks, 256>>>(
         thrust::raw_pointer_cast(chunk_box_.data()), thrust::raw_pointer_cast(chunk_begin_.data()),
         thrust::raw_pointer_cast(box_start_.data()), thrust::raw_pointer_cast(chunk_start_.data()),
@@ -816,9 +820,7 @@ float tsnecuda::FftRepulsion<D>::Compute(GpuOptions &gpu_opt, thrust::device_vec
         thrust::raw_pointer_cast(interpolated_.data()),
         N, n_boxes);
     TSNE_MAYBE_SYNC();
-    const float sum_q = thrust::reduce(normalization_.begin(), normalization_.end(), 0.0f,
-                                       thrust::plus<float>());
-    return sum_q - N;
+    tsnecuda::util::SumOnDevice(thrust::raw_pointer_cast(normalization_.data()), N, z, sum_partials_);
 }
 
 template class tsnecuda::FftRepulsion<1>;

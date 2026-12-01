@@ -16,6 +16,13 @@
 namespace tsnecuda {
 namespace util {
 
+// Writes the sum of n floats to result, on the GPU, without returning to the
+// host, and in a fixed order, so the same on every run. partials is a
+// workspace.
+void SumOnDevice(const float *values, const int n, float *result,
+                 thrust::device_vector<float> &partials);
+
+
 /**
 * @brief Reduce a matrix by summing then multiplying by alpha along the reduction axis
 * 

@@ -2,6 +2,7 @@
 // for the FFT approximation.
 
 #include "include/kernels/exact_repulsion.h"
+#include "include/util/reduce_utils.h"
 #include <thrust/reduce.h>
 
 namespace
@@ -136,8 +137,9 @@ __global__ void DirectRepulsionKernel(float *__restrict__ forces,
 }
 
 template <int D>
-float LaunchDirect(thrust::device_vector<float> &points, thrust::device_vector<float> &forces,
-                   thrust::device_vector<float> &row_sums, const int N)
+void LaunchDirect(thrust::device_vector<float> &points, thrust::device_vector<float> &forces,
+                  thrust::device_vector<float> &row_sums, thrust::device_vector<float> &partials,
+                  float *z, const int N)
 {
     DirectRepulsionKernel<D><<<(N + kTile - 1) / kTile, kTile>>>(
         thrust::raw_pointer_cast(forces.data()),
@@ -145,7 +147,7 @@ float LaunchDirect(thrust::device_vector<float> &points, thrust::device_vector<f
         thrust::raw_pointer_cast(points.data()),
         N);
     TSNE_MAYBE_SYNC();
-    return thrust::reduce(row_sums.begin(), row_sums.begin() + N, 0.0f, thrust::plus<float>());
+    tsnecuda::util::SumOnDevice(thrust::raw_pointer_cast(row_sums.data()), N, z, partials);
 }
 
 template <int D>
@@ -181,20 +183,22 @@ double tsnecuda::ExactRepulsion(thrust::device_vector<float> &points,
     }
 }
 
-float tsnecuda::DirectRepulsion(thrust::device_vector<float> &points,
-                                thrust::device_vector<float> &repulsive_forces,
-                                thrust::device_vector<float> &row_sums,
-                                const int num_points,
-                                const int num_components)
+void tsnecuda::DirectRepulsion(thrust::device_vector<float> &points,
+                               thrust::device_vector<float> &repulsive_forces,
+                               thrust::device_vector<float> &row_sums,
+                               thrust::device_vector<float> &partials,
+                               float *z,
+                               const int num_points,
+                               const int num_components)
 {
     switch (num_components)
     {
     case 1:
-        return LaunchDirect<1>(points, repulsive_forces, row_sums, num_points);
+        return LaunchDirect<1>(points, repulsive_forces, row_sums, partials, z, num_points);
     case 2:
-        return LaunchDirect<2>(points, repulsive_forces, row_sums, num_points);
+        return LaunchDirect<2>(points, repulsive_forces, row_sums, partials, z, num_points);
     case 3:
-        return LaunchDirect<3>(points, repulsive_forces, row_sums, num_points);
+        return LaunchDirect<3>(points, repulsive_forces, row_sums, partials, z, num_points);
     default:
         throw tsnecuda::Error("The direct repulsion supports 1, 2 or 3 dimensions.");
     }

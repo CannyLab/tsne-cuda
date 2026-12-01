@@ -19,13 +19,16 @@ double ExactRepulsion(thrust::device_vector<float> &points,
                       const int num_components);
 
 // The same sums in float, for t-SNE on inputs small enough that summing over
-// every pair is faster than the FFT approximation. row_sums is a workspace of
-// num_points values. Returns Z. The result is the same on every run.
-float DirectRepulsion(thrust::device_vector<float> &points,
-                      thrust::device_vector<float> &repulsive_forces,
-                      thrust::device_vector<float> &row_sums,
-                      const int num_points,
-                      const int num_components);
+// every pair is faster than the FFT approximation, with Z written to z on the
+// GPU. row_sums (num_points values) and partials are workspaces. The result
+// is the same on every run.
+void DirectRepulsion(thrust::device_vector<float> &points,
+                     thrust::device_vector<float> &repulsive_forces,
+                     thrust::device_vector<float> &row_sums,
+                     thrust::device_vector<float> &partials,
+                     float *z,
+                     const int num_points,
+                     const int num_components);
 
 } // namespace tsnecuda
 

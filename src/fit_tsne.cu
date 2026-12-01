@@ -38,6 +38,47 @@ bool UseDirectRepulsion(int num_components, int num_points)
     return num_points <= kDirectMaxPoints[num_components];
 }
 
+// Relabeling the points (see RunTsneD). new_to_old[n] is the original index
+// of point n.
+__global__ void RelabelNeighbors(int64_t *__restrict__ new_indices, float *__restrict__ new_distances,
+                                 const int64_t *__restrict__ indices, const float *__restrict__ distances,
+                                 const int *__restrict__ new_to_old, const int *__restrict__ old_to_new,
+                                 const int num_points, const int k)
+{
+    const long long t = threadIdx.x + static_cast<long long>(blockIdx.x) * blockDim.x;
+    if (t >= static_cast<long long>(num_points) * k)
+        return;
+    const long long source = static_cast<long long>(new_to_old[t / k]) * k + t % k;
+    const int64_t neighbor = indices[source];
+    new_indices[t] = neighbor < 0 ? neighbor : old_to_new[neighbor];
+    new_distances[t] = distances[source];
+}
+
+__global__ void InvertPermutation(int *__restrict__ old_to_new, const int *__restrict__ new_to_old, const int n)
+{
+    const int i = threadIdx.x + blockIdx.x * blockDim.x;
+    if (i < n)
+        old_to_new[new_to_old[i]] = i;
+}
+
+// Embeddings are num_components x num_points. Gather: from the original order
+// to the new one; scatter: back.
+__global__ void GatherPoints(float *__restrict__ out, const float *__restrict__ in,
+                             const int *__restrict__ new_to_old, const int num_points, const long long num_values)
+{
+    const long long t = threadIdx.x + static_cast<long long>(blockIdx.x) * blockDim.x;
+    if (t < num_values)
+        out[t] = in[(t / num_points) * num_points + new_to_old[t % num_points]];
+}
+
+__global__ void ScatterPoints(float *__restrict__ out, const float *__restrict__ in,
+                              const int *__restrict__ new_to_old, const int num_points, const long long num_values)
+{
+    const long long t = threadIdx.x + static_cast<long long>(blockIdx.x) * blockDim.x;
+    if (t < num_values)
+        out[(t / num_points) * num_points + new_to_old[t % num_points]] = in[t];
+}
+
 // t-SNE into D dimensions. The embedding is D x num_points: all of the first
 // coordinates, then all of the second, and so on.
 template <int D>
@@ -112,9 +153,6 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
     // TODO: Pre-determine GPU/CPU memory requirements, since we will know them ahead of time, and can estimate
     // if you're going to run out of GPU memory
     // TODO: Investigate what it takes to use unified memory + Async fetch and execution
-    float *knn_squared_distances = new float[num_points * num_neighbors];
-    memset(knn_squared_distances, 0, num_points * num_neighbors * sizeof(float));
-    int64_t *knn_indices = new int64_t[num_points * num_neighbors];
 
     // Set cache configs
     // cudaFuncSetCacheConfig(tsnecuda::IntegrationKernel, cudaFuncCachePreferL1);
@@ -132,15 +170,46 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
     // TODO: See if we can gain some time here by updating FAISS, and building better indicies
     // TODO: Add suport for arbitrary metrics on GPU (Introduced by recent FAISS computation)
     // TODO: Expose Multi-GPU computation (+ Add streaming memory support for GPU optimization)
-    tsnecuda::util::KNearestNeighbors(gpu_opt, opt, knn_indices, knn_squared_distances, high_dim_points, high_dim, num_points, num_neighbors);
-    thrust::device_vector<int64_t> knn_indices_long_device(knn_indices, knn_indices + num_points * num_neighbors);
+    thrust::device_vector<int64_t> knn_indices_long_device;
+    thrust::device_vector<float> knn_squared_distances_device;
+    std::vector<int> locality_order;
+    tsnecuda::util::KNearestNeighbors(gpu_opt, opt, knn_indices_long_device, knn_squared_distances_device,
+                                      high_dim_points, high_dim, num_points, num_neighbors, &locality_order);
+
+    // For large inputs, renumber the points in an order where neighbors are
+    // mostly near each other in memory, from the neighbor search. The
+    // attractive forces then read each point's neighbors from nearby memory
+    // instead of all over it. Embeddings are put back in the original order
+    // whenever they are copied out. TSNE_RELABEL=0 turns this off, for tuning.
+    const char *relabel_setting = std::getenv("TSNE_RELABEL");
+    const bool relabeled = !locality_order.empty() &&
+                           !(relabel_setting != nullptr && std::string(relabel_setting) == "0");
+    thrust::device_vector<int> new_to_old_device;
+    if (relabeled)
+    {
+        const long long num_entries = static_cast<long long>(num_points) * num_neighbors;
+        new_to_old_device.assign(locality_order.begin(), locality_order.end());
+        thrust::device_vector<int> old_to_new_device(num_points);
+        InvertPermutation<<<(num_points + 255) / 256, 256>>>(
+            thrust::raw_pointer_cast(old_to_new_device.data()), thrust::raw_pointer_cast(new_to_old_device.data()),
+            num_points);
+        thrust::device_vector<int64_t> relabeled_indices(num_entries);
+        thrust::device_vector<float> relabeled_distances(num_entries);
+        RelabelNeighbors<<<static_cast<int>((num_entries + 255) / 256), 256>>>(
+            thrust::raw_pointer_cast(relabeled_indices.data()), thrust::raw_pointer_cast(relabeled_distances.data()),
+            thrust::raw_pointer_cast(knn_indices_long_device.data()),
+            thrust::raw_pointer_cast(knn_squared_distances_device.data()),
+            thrust::raw_pointer_cast(new_to_old_device.data()), thrust::raw_pointer_cast(old_to_new_device.data()),
+            num_points, num_neighbors);
+        GpuErrorCheck(cudaGetLastError());
+        knn_indices_long_device.swap(relabeled_indices);
+        knn_squared_distances_device.swap(relabeled_distances);
+    }
     thrust::device_vector<int> pij_indices_device(num_points * num_neighbors);
     tsnecuda::util::PostprocessNeighborIndices(gpu_opt, pij_indices_device, knn_indices_long_device,
                                                num_points, num_neighbors);
 
     // Max-norm the distances to avoid exponentiating by large numbers
-    thrust::device_vector<float> knn_squared_distances_device(knn_squared_distances,
-                                                              knn_squared_distances + (num_points * num_neighbors));
     tsnecuda::util::MaxNormalizeDeviceVector(knn_squared_distances_device);
 
     END_IL_TIMER(_time_knn);
@@ -162,8 +231,6 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
     knn_squared_distances_device.shrink_to_fit();
     // knn_indices_long_device.clear();
     // knn_indices_long_device.shrink_to_fit();
-    delete[] knn_squared_distances;
-    delete[] knn_indices;
 
     // Symmetrize the pij matrix
     thrust::device_vector<float> pij_device(num_points * num_neighbors);
@@ -197,6 +264,32 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
 
     // Initialize Low-Dim Points
     thrust::device_vector<float> points_device(num_points * D);
+    // Copying embeddings in and out, in the original order
+    thrust::device_vector<float> order_workspace(relabeled ? num_points * D : 0);
+    auto copy_in = [&](const float *host)
+    {
+        if (!relabeled)
+        {
+            thrust::copy(host, host + points_device.size(), points_device.begin());
+            return;
+        }
+        thrust::copy(host, host + points_device.size(), order_workspace.begin());
+        GatherPoints<<<static_cast<int>((points_device.size() + 255) / 256), 256>>>(
+            thrust::raw_pointer_cast(points_device.data()), thrust::raw_pointer_cast(order_workspace.data()),
+            thrust::raw_pointer_cast(new_to_old_device.data()), num_points, points_device.size());
+    };
+    auto copy_out = [&](float *host)
+    {
+        if (!relabeled)
+        {
+            thrust::copy(points_device.begin(), points_device.end(), host);
+            return;
+        }
+        ScatterPoints<<<static_cast<int>((points_device.size() + 255) / 256), 256>>>(
+            thrust::raw_pointer_cast(order_workspace.data()), thrust::raw_pointer_cast(points_device.data()),
+            thrust::raw_pointer_cast(new_to_old_device.data()), num_points, points_device.size());
+        thrust::copy(order_workspace.begin(), order_workspace.end(), host);
+    };
     thrust::device_vector<float> random_vector_device(points_device.size());
 
     std::default_random_engine generator(opt.random_seed);
@@ -225,7 +318,7 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
         // Load from vector
         if (opt.preinit_data != nullptr)
         {
-            thrust::copy(opt.preinit_data, opt.preinit_data + points_device.size(), points_device.begin());
+            copy_in(opt.preinit_data);
         }
         else
         {
@@ -237,7 +330,7 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
         // Copy the pre-init data
         if (opt.preinit_data != nullptr)
         {
-            thrust::copy(opt.preinit_data, opt.preinit_data + points_device.size(), points_device.begin());
+            copy_in(opt.preinit_data);
         }
         else
         {
@@ -328,17 +421,21 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
 
     END_IL_TIMER(_time_init_fft);
 
-    // Computes the repulsive forces for the current points and returns the
-    // normalization Z = sum over i != j of 1 / (1 + |y_i - y_j|^2).
-    auto compute_repulsive_forces = [&]() -> float
+    // Computes the repulsive forces for the current points and the
+    // normalization Z = sum over i != j of 1 / (1 + |y_i - y_j|^2), which
+    // stays on the GPU: the host only reads it to print or at the end.
+    thrust::device_vector<float> z_device(1);
+    thrust::device_vector<float> sum_partials_device;
+    float *z = thrust::raw_pointer_cast(z_device.data());
+    auto compute_repulsive_forces = [&]()
     {
         START_IL_TIMER();
-        const float z = direct
-                            ? tsnecuda::DirectRepulsion(points_device, repulsive_forces_device, row_sums_device,
-                                                        num_points, D)
-                            : repulsion->Compute(gpu_opt, points_device, repulsive_forces_device);
+        if (direct)
+            tsnecuda::DirectRepulsion(points_device, repulsive_forces_device, row_sums_device,
+                                      sum_partials_device, z, num_points, D);
+        else
+            repulsion->Compute(gpu_opt, points_device, repulsive_forces_device, z);
         END_IL_TIMER(_time_repulsion);
-        return z;
     };
 
     float kl_divergence = 0.0f;
@@ -355,11 +452,13 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
         }
         END_IL_TIMER(_time_other);
 
-        normalization = compute_repulsive_forces();
+        compute_repulsive_forces();
 
         // Printed with the gradient norm below. It needs the points before
         // this step moves them.
         const bool print_step = opt.verbosity >= 1 && step % opt.print_interval == 0;
+        if (print_step)
+            normalization = z_device[0];
         if (print_step)
             kl_divergence = tsnecuda::ComputeKlDivergence(
                 pij_device, pij_indices_device, pij_kl_weights_device, points_device,
@@ -391,7 +490,7 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
                               gains_device,
                               old_forces_device,
                               eta,
-                              normalization,
+                              z,
                               momentum,
                               attr_exaggeration,
                               num_points * D,
@@ -428,7 +527,7 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
         if (send_zmq)
         {
             zmq::message_t message(sizeof(float) * opt.num_points * D);
-            thrust::copy(points_device.begin(), points_device.end(), static_cast<float *>(message.data()));
+            copy_out(static_cast<float *>(message.data()));
             bool res = false;
             res = publisher.send(message);
             zmq::message_t request;
@@ -443,7 +542,7 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
 
         if (opt.get_dump_points() && step % opt.get_dump_interval() == 0)
         {
-            thrust::copy(points_device.begin(), points_device.end(), host_ys);
+            copy_out(host_ys);
             for (int i = 0; i < opt.num_points; i++)
             {
                 for (int d = 0; d < D; d++)
@@ -456,16 +555,16 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
         if (opt.return_style == tsnecuda::RETURN_STYLE::SNAPSHOT && step % snap_interval == 0 &&
             snap_num < opt.num_snapshots - 1 && opt.return_data != nullptr)
         {
-            thrust::copy(points_device.begin(),
-                         points_device.end(),
-                         snap_num * opt.num_points * D + opt.return_data);
+            copy_out(snap_num * opt.num_points * D + opt.return_data);
             snap_num += 1;
         }
     } // End for loop
 
     // The KL divergence of the embedding that is returned. The last step
     // moved the points, so compute Z for them again.
-    const float final_normalization = compute_repulsive_forces();
+    compute_repulsive_forces();
+    const float final_normalization = z_device[0];
+    normalization = final_normalization;
     opt.kl_divergence = tsnecuda::ComputeKlDivergence(
         pij_device, pij_indices_device, pij_kl_weights_device, points_device,
         final_normalization, num_points, num_neighbors, D);
@@ -496,7 +595,7 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
     // Handle a once off return type
     if (opt.return_style == tsnecuda::RETURN_STYLE::ONCE && opt.return_data != nullptr)
     {
-        thrust::copy(points_device.begin(), points_device.end(), opt.return_data);
+        copy_out(opt.return_data);
     }
 
     // Handle snapshoting: the final embedding fills the remaining snapshots
@@ -504,7 +603,7 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
     if (opt.return_style == tsnecuda::RETURN_STYLE::SNAPSHOT && opt.return_data != nullptr)
     {
         for (; snap_num < opt.num_snapshots; snap_num++)
-            thrust::copy(points_device.begin(), points_device.end(), snap_num * opt.num_points * D + opt.return_data);
+            copy_out(snap_num * opt.num_points * D + opt.return_data);
     }
 
     // Return some final values

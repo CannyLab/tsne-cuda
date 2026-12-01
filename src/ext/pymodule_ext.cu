@@ -167,9 +167,10 @@ float FftRepulsionOnce(tsnecuda::GpuOptions &gpu_opt, thrust::device_vector<floa
                        const tsnecuda::FftGridOptions &grid, int *boxes_used)
 {
     tsnecuda::FftRepulsion<D> repulsion(num_points, grid);
-    const float z = repulsion.Compute(gpu_opt, points, forces);
+    thrust::device_vector<float> z(1);
+    repulsion.Compute(gpu_opt, points, forces, thrust::raw_pointer_cast(z.data()));
     *boxes_used = repulsion.boxes_per_dim();
-    return z;
+    return z[0];
 }
 } // namespace
 
@@ -201,8 +202,10 @@ int pymodule_repulsion(float *points,
         }
         else if (method == 3)
         {
-            thrust::device_vector<float> row_sums(num_points);
-            *z = tsnecuda::DirectRepulsion(points_device, forces_device, row_sums, num_points, num_components);
+            thrust::device_vector<float> row_sums(num_points), partials, z_device(1);
+            tsnecuda::DirectRepulsion(points_device, forces_device, row_sums, partials,
+                                      thrust::raw_pointer_cast(z_device.data()), num_points, num_components);
+            *z = z_device[0];
         }
         else
         {
@@ -259,8 +262,12 @@ int pymodule_knn(float *points,
     {
         tsnecuda::GpuOptions gpu_opt(gpu_device);
         tsnecuda::Options opt;
-        tsnecuda::util::KNearestNeighbors(gpu_opt, opt, indices, distances, points, num_dims, num_points,
-                                          num_neighbors);
+        thrust::device_vector<int64_t> indices_device;
+        thrust::device_vector<float> distances_device;
+        tsnecuda::util::KNearestNeighbors(gpu_opt, opt, indices_device, distances_device, points, num_dims,
+                                          num_points, num_neighbors);
+        thrust::copy(indices_device.begin(), indices_device.end(), indices);
+        thrust::copy(distances_device.begin(), distances_device.end(), distances);
         return 0;
     }
     catch (const std::exception &e)

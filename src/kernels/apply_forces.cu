@@ -16,11 +16,12 @@ __global__ void IntegrationKernel(
     float *__restrict__ gains,
     float *__restrict__ old_forces,
     const float eta,
-    const float normalization,
+    const float *__restrict__ normalization_device,
     const float momentum,
     const float exaggeration,
     const int num_values)
 {
+    const float normalization = *normalization_device;
     const int inc = blockDim.x * gridDim.x;
     for (int i = threadIdx.x + blockIdx.x * blockDim.x; i < num_values; i += inc)
     {
@@ -49,7 +50,7 @@ void tsnecuda::ApplyForces(tsnecuda::GpuOptions &gpu_opt,
                            thrust::device_vector<float> &gains,
                            thrust::device_vector<float> &old_forces,
                            const float eta,
-                           const float normalization,
+                           const float *normalization,
                            const float momentum,
                            const float exaggeration,
                            const int num_values,
