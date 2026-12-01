@@ -10,7 +10,9 @@
 #include "include/util/distance_utils.h"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <future>
+#include <string>
 
 // This really does a simultaneous row/col matrix vector broadcast
 // to compute ||x^2|| + ||y^2|| - 2 x^Ty.
@@ -87,6 +89,16 @@ void tsnecuda::util::KNearestNeighbors(tsnecuda::GpuOptions &gpu_opt,
         std::sqrt(static_cast<float>(num_points)));
     const int32_t kNumCellsToProbe = 20;
 
+    // An exact search, comparing every pair of points, is faster than the IVF
+    // index (whose k-means training alone takes 0.2 to 1 s) up to about this
+    // many pair-dimension products, and finds the true neighbors: MNIST's
+    // 70,000 points in 784 dimensions take 0.4 s on an RTX 4090 instead of
+    // 1.8 s. TSNE_KNN=exact or ivf overrides the choice, for tuning.
+    const double kExactMaxWork = 5e12;
+    bool exact = static_cast<double>(num_points) * num_points * num_dims <= kExactMaxWork;
+    if (const char *v = std::getenv("TSNE_KNN"))
+        exact = std::string(v) == "exact";
+
     // Construct the CPU version of the index
     faiss::IndexFlatL2 quantizer(num_dims);
     faiss::IndexIVFFlat cpu_index(&quantizer, num_dims, kNumCells, faiss::METRIC_L2);
@@ -100,14 +112,27 @@ void tsnecuda::util::KNearestNeighbors(tsnecuda::GpuOptions &gpu_opt,
         // pure coordination overhead and, on a shared multi-GPU machine, grabs
         // resources on every GPU rather than the one the caller asked for.
         faiss::gpu::StandardGpuResources res;
-        faiss::Index *search_index =
-            faiss::gpu::index_cpu_to_gpu(&res, gpu_opt.device, &cpu_index);
+        // FAISS's pinned staging memory takes 0.1 s or more to allocate and
+        // doesn't speed up a search this size.
+        res.setPinnedMemory(0);
+        faiss::Index *search_index;
+        if (exact)
+        {
+            faiss::gpu::GpuIndexFlatConfig config;
+            config.device = gpu_opt.device;
+            search_index = new faiss::gpu::GpuIndexFlatL2(&res, num_dims, config);
+        }
+        else
+        {
+            search_index = faiss::gpu::index_cpu_to_gpu(&res, gpu_opt.device, &cpu_index);
+        }
 
         search_index->train(num_points, points);
         search_index->add(num_points, points);
         // Search in batches. FAISS's IVF search takes temporary GPU memory
         // for all of its queries at once, num_near_neighbors * nprobe * 8
-        // bytes each: 14.7 GB for a million points with 92 neighbors.
+        // bytes each: 14.7 GB for a million points with 92 neighbors. (The
+        // exact search tiles its work itself.)
         const int64_t bytes_per_query = static_cast<int64_t>(num_near_neighbors) * kNumCellsToProbe * 8;
         const int64_t batch_size = std::max<int64_t>(1, (static_cast<int64_t>(256) << 20) / bytes_per_query);
         for (int64_t start = 0; start < num_points; start += batch_size)
@@ -163,6 +188,28 @@ void tsnecuda::util::KNearestNeighbors(tsnecuda::GpuOptions &gpu_opt,
                       exact_indices.begin() + (r + 1) * num_near_neighbors,
                       indices + short_rows[r] * num_near_neighbors);
         }
+    }
+
+    // Each point should be its own first neighbor at distance exactly 0, which
+    // the perplexity search leaves out of P. The exact search computes
+    // distances as |x|^2 + |y|^2 - 2 x.y, which leaves a point a small
+    // distance from itself (and can rank an identical point first).
+    for (int64_t i = 0; i < num_points; i++)
+    {
+        int64_t *row = indices + i * num_near_neighbors;
+        float *row_distances = distances + i * num_near_neighbors;
+        for (int k = 0; k < num_near_neighbors; k++)
+        {
+            if (row[k] == i)
+            {
+                std::swap(row[0], row[k]);
+                std::swap(row_distances[0], row_distances[k]);
+                row_distances[0] = 0.0f;
+                break;
+            }
+        }
+        for (int k = 1; k < num_near_neighbors; k++)
+            row_distances[k] = std::max(row_distances[k], 0.0f);
     }
 }
 
