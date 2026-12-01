@@ -24,7 +24,6 @@
 #include "include/kernels/attr_forces.h"
 #include "include/kernels/perplexity_search.h"
 #include "include/kernels/nbodyfft.h"
-#include "include/kernels/rep_forces.h"
 #include "include/kernels/kl_divergence.h"
 
 #ifndef NO_ZMQ

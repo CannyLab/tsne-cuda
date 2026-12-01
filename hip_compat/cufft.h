@@ -10,7 +10,9 @@
 #define cufftComplex hipfftComplex
 #define cufftCreate hipfftCreate
 #define cufftDestroy hipfftDestroy
+#define cufftMakePlan1d hipfftMakePlan1d
 #define cufftMakePlan2d hipfftMakePlan2d
+#define cufftMakePlan3d hipfftMakePlan3d
 #define cufftMakePlanMany hipfftMakePlanMany
 #define cufftExecR2C hipfftExecR2C
 #define cufftExecC2R hipfftExecC2R

@@ -27,7 +27,7 @@ void ApplyForces(
                     const float normalization,
                     const float momentum,
                     const float exaggeration,
-                    const int num_points,
+                    const int num_values, // num_points * num_components
                     const int num_blocks
             );
 }

@@ -13,124 +13,10 @@
 #include <thrust/gather.h>
 #include <thrust/scan.h>
 
-__global__ void ComputePijxQijKernel(
-    float *__restrict__ attr_forces,
-    const float *__restrict__ pij,
-    const float *__restrict__ points,
-    const int *__restrict__ coo_indices, // Row vector of 2x NNz which has COO format
-    const int num_points,
-    const int num_nonzero)
-{
-    register int TID, i, j;
-    register float ix, iy, jx, jy, dx, dy, pijqij;
-    TID = threadIdx.x + blockIdx.x * blockDim.x;
-    if (TID >= num_nonzero)
-        return;
-
-    i = coo_indices[2 * TID];     // Point A
-    j = coo_indices[2 * TID + 1]; // Point B
-
-    ix = points[i];                                       // Ax
-    iy = points[num_points + i];                          //Ay
-    jx = points[j];                                       //Bx
-    jy = points[num_points + j];                          // By
-    dx = ix - jx;                                         // X distance
-    dy = iy - jy;                                         // Y distance
-    pijqij = pij[TID] / (1 + dx * dx + dy * dy);          // Normalizing factor
-    atomicAdd(attr_forces + i, pijqij * dx);              // Update with X distances
-    atomicAdd(attr_forces + num_points + i, pijqij * dy); // Update with Y distances
-}
-
-void tsnecuda::ComputeAttractiveForces(
-    tsnecuda::GpuOptions &gpu_opt,
-    thrust::device_vector<float> &attr_forces,
-    thrust::device_vector<float> &sparse_pij,
-    thrust::device_vector<int> &pij_row_ptr,
-    thrust::device_vector<int> &pij_col_ind,
-    thrust::device_vector<int> &coo_indices,
-    thrust::device_vector<float> &points,
-    thrust::device_vector<float> &ones,
-    const int num_points,
-    const int num_nonzero)
-{
-    // Computes pij*qij for each i,j
-    // TODO: this is bad style
-    const int BLOCKSIZE = 1024;
-    const int NBLOCKS = iDivUp(num_nonzero, BLOCKSIZE);
-    ComputePijxQijKernel<<<NBLOCKS, BLOCKSIZE>>>(
-        thrust::raw_pointer_cast(attr_forces.data()),
-        thrust::raw_pointer_cast(sparse_pij.data()),
-        thrust::raw_pointer_cast(points.data()),
-        thrust::raw_pointer_cast(coo_indices.data()),
-        num_points,
-        num_nonzero);
-    TSNE_MAYBE_SYNC();
-}
-
-__global__ void ComputePijxQijKernelV2(
-    float *__restrict__ attr_forces,
-    const float *__restrict__ points,
-    const float *__restrict__ pij,
-    const int *__restrict__ pij_row_ptr,
-    const int *__restrict__ pij_col_ind,
-    const int num_points)
-{
-    register int TID, i, j, jidx, jidx_end;
-    register float ix, iy, jx, jy, dx, dy, pijqij;
-    register float acc_x = 0, acc_y = 0;
-    TID = threadIdx.x + blockIdx.x * blockDim.x;
-
-    if (TID >= num_points)
-        return;
-
-    // Thread ID is point set
-    i = TID;
-    ix = points[i];
-    iy = points[num_points + i];
-    jidx_end = pij_row_ptr[TID + 1];
-    for (jidx = pij_row_ptr[TID]; jidx < jidx_end; jidx++)
-    {
-        j = pij_col_ind[jidx];
-        jx = points[j];
-        jy = points[num_points + j];
-        dx = ix - jx; // X distance
-        dy = iy - jy; // Y distance
-        pijqij = pij[jidx] / (1 + dx * dx + dy * dy);
-        acc_x += pijqij * dx;
-        acc_y += pijqij * dy;
-    }
-    attr_forces[i] = acc_x;
-    attr_forces[num_points + i] = acc_y;
-}
-
-void tsnecuda::ComputeAttractiveForcesV2(
-    tsnecuda::GpuOptions &gpu_opt,
-    thrust::device_vector<float> &attr_forces,
-    thrust::device_vector<float> &sparse_pij,
-    thrust::device_vector<int> &pij_row_ptr,
-    thrust::device_vector<int> &pij_col_ind,
-    thrust::device_vector<int> &coo_indices,
-    thrust::device_vector<float> &points,
-    thrust::device_vector<float> &ones,
-    const int num_points,
-    const int num_nonzero)
-{
-    const int BLOCKSIZE = 1024;
-    const int NBLOCKS = iDivUp(num_points, BLOCKSIZE);
-    ComputePijxQijKernelV2<<<NBLOCKS, BLOCKSIZE>>>(
-        thrust::raw_pointer_cast(attr_forces.data()),
-        thrust::raw_pointer_cast(points.data()),
-        thrust::raw_pointer_cast(sparse_pij.data()),
-        thrust::raw_pointer_cast(pij_row_ptr.data()),
-        thrust::raw_pointer_cast(pij_col_ind.data()),
-        num_points);
-    TSNE_MAYBE_SYNC();
-}
-
+template <int D>
 __global__ void ComputePijxQijKernelV3(
     float *__restrict__ attr_forces,
-    float *__restrict__ workspace_x,
-    float *__restrict__ workspace_y,
+    float *__restrict__ workspace,
     const float *__restrict__ pij,
     const int *__restrict__ pij_ind,
     const uint8_t *__restrict__ pij_kl_weights,
@@ -139,36 +25,41 @@ __global__ void ComputePijxQijKernelV3(
     const int num_neighbors,
     const bool add_one_way)
 {
-    register int TID, i, j;
-    register float ix, iy, jx, jy, dx, dy, pijqij;
-    TID = threadIdx.x + blockIdx.x * blockDim.x; // This is the location in the pij matrix
+    const int TID = threadIdx.x + blockIdx.x * blockDim.x; // This is the location in the pij matrix
     if (TID >= num_points * num_neighbors)
         return;
 
-    i = TID / num_neighbors;
-    j = pij_ind[TID];
+    const int i = TID / num_neighbors;
+    const int j = pij_ind[TID];
 
-    ix = points[i];
-    iy = points[num_points + i];
-    jx = points[j];
-    jy = points[num_points + j];
-    dx = ix - jx; // X distance
-    dy = iy - jy; // Y distance
-    pijqij = pij[TID] / (1 + dx * dx + dy * dy);
+    float diff[D];
+#pragma unroll
+    for (int d = 0; d < D; d++)
+        diff[d] = points[d * num_points + i] - points[d * num_points + j];
+    float r2 = 1;
+#pragma unroll
+    for (int d = 0; d < D; d++)
+        r2 += diff[d] * diff[d];
+    const float pijqij = pij[TID] / r2;
 
-    workspace_x[TID] = pijqij * dx;
-    workspace_y[TID] = pijqij * dy;
+    // The workspace holds each entry's force, one dimension after another.
+    const int num_entries = num_points * num_neighbors;
+#pragma unroll
+    for (int d = 0; d < D; d++)
+        workspace[d * num_entries + TID] = pijqij * diff[d];
 
     // A one-way entry also pulls point j toward i (see OneWayEntries).
     if (add_one_way && pij_kl_weights[TID] == 2)
     {
-        atomicAdd(attr_forces + j, -pijqij * dx);
-        atomicAdd(attr_forces + num_points + j, -pijqij * dy);
+#pragma unroll
+        for (int d = 0; d < D; d++)
+            atomicAdd(attr_forces + d * num_points + j, -pijqij * diff[d]);
     }
 }
 
 // Strict mode: one thread per chunk of one-way entries, all with the same j,
 // adds up point j's attraction to their points i in order.
+template <int D>
 __global__ void ComputeOneWayChunkForces(
     float *__restrict__ chunk_forces,
     const int *__restrict__ chunk_target,
@@ -185,62 +76,78 @@ __global__ void ComputeOneWayChunkForces(
         return;
 
     const int j = chunk_target[chunk];
-    const float jx = points[j];
-    const float jy = points[num_points + j];
-    float acc_x = 0.0f, acc_y = 0.0f;
+    float yj[D], acc[D];
+#pragma unroll
+    for (int d = 0; d < D; d++)
+    {
+        yj[d] = points[d * num_points + j];
+        acc[d] = 0.0f;
+    }
     const int end = chunk_end[chunk];
     for (int entry = chunk_begin[chunk]; entry < end; entry++)
     {
         const int i = source[entry];
-        const float dx = jx - points[i];
-        const float dy = jy - points[num_points + i];
-        const float pijqij = pij[entry] / (1 + dx * dx + dy * dy);
-        acc_x += pijqij * dx;
-        acc_y += pijqij * dy;
+        float diff[D];
+#pragma unroll
+        for (int d = 0; d < D; d++)
+            diff[d] = yj[d] - points[d * num_points + i];
+        float r2 = 1;
+#pragma unroll
+        for (int d = 0; d < D; d++)
+            r2 += diff[d] * diff[d];
+        const float pijqij = pij[entry] / r2;
+#pragma unroll
+        for (int d = 0; d < D; d++)
+            acc[d] += pijqij * diff[d];
     }
-    chunk_forces[chunk] = acc_x;
-    chunk_forces[num_chunks + chunk] = acc_y;
+#pragma unroll
+    for (int d = 0; d < D; d++)
+        chunk_forces[d * num_chunks + chunk] = acc[d];
 }
 
 // Adds each point's terms to attr_forces, which holds the one-way terms added
 // by ComputePijxQijKernelV3 (default) or is zero (strict mode, where the
 // point's one-way chunks are added here in order).
+template <int D>
 __global__ void reduce_sum_kernel(
     float *__restrict__ attr_forces,
-    const float *__restrict__ workspace_x,
-    const float *__restrict__ workspace_y,
+    const float *__restrict__ workspace,
     const float *__restrict__ chunk_forces,
     const int *__restrict__ target_chunk_start,
     const int num_chunks,
     const int num_points,
     const int num_neighbors)
 {
-    register int TID, jend, j;
-    register float acc_x, acc_y;
-    TID = threadIdx.x + blockIdx.x * blockDim.x; // This is the location in the pij matrix
+    const int TID = threadIdx.x + blockIdx.x * blockDim.x;
     if (TID >= num_points)
         return;
 
-    acc_x = 0.0f;
-    acc_y = 0.0f;
-    jend = (TID + 1) * num_neighbors;
-    for (j = TID * num_neighbors; j < jend; j++)
+    const int num_entries = num_points * num_neighbors;
+    float acc[D];
+#pragma unroll
+    for (int d = 0; d < D; d++)
+        acc[d] = 0.0f;
+    int jend = (TID + 1) * num_neighbors;
+    for (int j = TID * num_neighbors; j < jend; j++)
     {
-        acc_x += workspace_x[j];
-        acc_y += workspace_y[j];
+#pragma unroll
+        for (int d = 0; d < D; d++)
+            acc[d] += workspace[d * num_entries + j];
     }
     if (target_chunk_start != nullptr)
     {
         jend = target_chunk_start[TID + 1];
-        for (j = target_chunk_start[TID]; j < jend; j++)
+        for (int j = target_chunk_start[TID]; j < jend; j++)
         {
-            acc_x += chunk_forces[j];
-            acc_y += chunk_forces[num_chunks + j];
+#pragma unroll
+            for (int d = 0; d < D; d++)
+                acc[d] += chunk_forces[d * num_chunks + j];
         }
     }
 
-    attr_forces[TID] += acc_x;
-    attr_forces[num_points + TID] += acc_y;
+#pragma unroll
+    for (int d = 0; d < D; d++)
+        attr_forces[d * num_points + TID] += acc[d];
 }
 
 namespace
@@ -294,7 +201,8 @@ void tsnecuda::BuildOneWayEntries(
     thrust::device_vector<int> &pij_indices_device,
     thrust::device_vector<uint8_t> &pij_kl_weights_device,
     const int num_points,
-    const int num_neighbors)
+    const int num_neighbors,
+    const int num_components)
 {
     // The one-way entries in index order, then grouped by j. The sort is
     // stable, so each group keeps index order.
@@ -330,7 +238,7 @@ void tsnecuda::BuildOneWayEntries(
     one_way.chunk_target.resize(num_chunks);
     one_way.chunk_begin.resize(num_chunks);
     one_way.chunk_end.resize(num_chunks);
-    one_way.chunk_forces.resize(2 * num_chunks);
+    one_way.chunk_forces.resize(num_components * num_chunks);
     const int num_threads = 256;
     WriteOneWayChunks<<<iDivUp(num_points, num_threads), num_threads>>>(
         thrust::raw_pointer_cast(one_way.chunk_target.data()),
@@ -342,8 +250,10 @@ void tsnecuda::BuildOneWayEntries(
     GpuErrorCheck(cudaGetLastError());
 }
 
-void tsnecuda::ComputeAttractiveForcesV3(
-    cublasHandle_t &handle,
+namespace
+{
+template <int D>
+void LaunchAttractiveForces(
     tsnecuda::GpuOptions &gpu_opt,
     thrust::device_vector<float> &attr_forces,
     thrust::device_vector<float> &pij_device,
@@ -351,37 +261,34 @@ void tsnecuda::ComputeAttractiveForcesV3(
     thrust::device_vector<uint8_t> &pij_kl_weights_device,
     thrust::device_vector<float> &pij_workspace_device,
     thrust::device_vector<float> &points_device,
-    thrust::device_vector<float> &ones_vec,
     const int num_points,
     const int num_neighbors,
-    const bool strict,
-    const bool symmetric,
-    OneWayEntries &one_way)
+    const bool add_one_way,
+    tsnecuda::OneWayEntries &one_way)
 {
-    // Step 1: Store the independent pij values  for x and y in the workspace.
-    // Async memset (not thrust::fill) to avoid a per-iteration host sync.
+    // Step 1: each entry's force, in the workspace. Async memset (not
+    // thrust::fill) to avoid a per-iteration host sync.
     cudaMemsetAsync(thrust::raw_pointer_cast(pij_workspace_device.data()), 0,
                     pij_workspace_device.size() * sizeof(float));
     const int BLOCKSIZE = gpu_opt.attr_kernel_threads;
     const int NBLOCKS = iDivUp(num_points * num_neighbors, BLOCKSIZE);
-    ComputePijxQijKernelV3<<<NBLOCKS, BLOCKSIZE>>>(
+    ComputePijxQijKernelV3<D><<<NBLOCKS, BLOCKSIZE>>>(
         thrust::raw_pointer_cast(attr_forces.data()),
-        thrust::raw_pointer_cast(pij_workspace_device.data()),                              // Workspace X
-        thrust::raw_pointer_cast(pij_workspace_device.data()) + num_points * num_neighbors, // Workspace Y
-        thrust::raw_pointer_cast(pij_device.data()),                                        // pij
-        thrust::raw_pointer_cast(pij_indices_device.data()),                                // pij_indices
+        thrust::raw_pointer_cast(pij_workspace_device.data()),
+        thrust::raw_pointer_cast(pij_device.data()),
+        thrust::raw_pointer_cast(pij_indices_device.data()),
         thrust::raw_pointer_cast(pij_kl_weights_device.data()),
-        thrust::raw_pointer_cast(points_device.data()),                                     // points
+        thrust::raw_pointer_cast(points_device.data()),
         num_points,
         num_neighbors,
-        symmetric && !strict);
+        add_one_way);
     TSNE_MAYBE_SYNC();
 
     // Built only in strict mode with symmetric on
     const int num_chunks = static_cast<int>(one_way.chunk_target.size());
     if (num_chunks > 0)
     {
-        ComputeOneWayChunkForces<<<iDivUp(num_chunks, 256), 256>>>(
+        ComputeOneWayChunkForces<D><<<iDivUp(num_chunks, 256), 256>>>(
             thrust::raw_pointer_cast(one_way.chunk_forces.data()),
             thrust::raw_pointer_cast(one_way.chunk_target.data()),
             thrust::raw_pointer_cast(one_way.chunk_begin.data()),
@@ -394,32 +301,50 @@ void tsnecuda::ComputeAttractiveForcesV3(
         TSNE_MAYBE_SYNC();
     }
 
-
-    const int NBLOCKS2 = iDivUp(num_points, 512);
-    reduce_sum_kernel<<<NBLOCKS2, 512>>>(
+    // Step 2: add up each point's entries (and its one-way chunks)
+    reduce_sum_kernel<D><<<iDivUp(num_points, 512), 512>>>(
         thrust::raw_pointer_cast(attr_forces.data()),
-        thrust::raw_pointer_cast(pij_workspace_device.data()),                              // Workspace X
-        thrust::raw_pointer_cast(pij_workspace_device.data()) + num_points * num_neighbors, // Workspace Y
+        thrust::raw_pointer_cast(pij_workspace_device.data()),
         num_chunks > 0 ? thrust::raw_pointer_cast(one_way.chunk_forces.data()) : nullptr,
         num_chunks > 0 ? thrust::raw_pointer_cast(one_way.target_chunk_start.data()) : nullptr,
         num_chunks,
         num_points,
         num_neighbors);
     TSNE_MAYBE_SYNC();
+}
+} // namespace
 
-
-    // // Setp 2: Reduce the X pij values into the attractive forces
-    // float kAlpha = 1.0f;
-    // float kBeta = 0.0f;
-    // CublasSafeCall(cublasSgemv(handle, CUBLAS_OP_N, num_points, num_neighbors, &kAlpha,
-    //                            thrust::raw_pointer_cast(pij_workspace_device.data()), num_points,
-    //                            thrust::raw_pointer_cast(ones_vec.data()), 1, &kBeta,
-    //                            thrust::raw_pointer_cast(attr_forces.data()), 1));
-
-    // // Setp 2: Reduce the Y pij values into the attractive forces
-    // CublasSafeCall(cublasSgemv(handle, CUBLAS_OP_N, num_points, num_neighbors, &kAlpha,
-    //                            thrust::raw_pointer_cast(pij_workspace_device.data()) + num_points * num_neighbors, num_points,
-    //                            thrust::raw_pointer_cast(ones_vec.data()), 1, &kBeta,
-    //                            thrust::raw_pointer_cast(attr_forces.data()) + num_points, 1));
-    // GpuErrorCheck(cudaDeviceSynchronize());
+void tsnecuda::ComputeAttractiveForcesV3(
+    tsnecuda::GpuOptions &gpu_opt,
+    thrust::device_vector<float> &attr_forces,
+    thrust::device_vector<float> &pij_device,
+    thrust::device_vector<int> &pij_indices_device,
+    thrust::device_vector<uint8_t> &pij_kl_weights_device,
+    thrust::device_vector<float> &pij_workspace_device,
+    thrust::device_vector<float> &points_device,
+    const int num_points,
+    const int num_neighbors,
+    const int num_components,
+    const bool strict,
+    const bool symmetric,
+    OneWayEntries &one_way)
+{
+    const bool add_one_way = symmetric && !strict;
+    switch (num_components)
+    {
+    case 1:
+        LaunchAttractiveForces<1>(gpu_opt, attr_forces, pij_device, pij_indices_device, pij_kl_weights_device,
+                                  pij_workspace_device, points_device, num_points, num_neighbors, add_one_way, one_way);
+        break;
+    case 2:
+        LaunchAttractiveForces<2>(gpu_opt, attr_forces, pij_device, pij_indices_device, pij_kl_weights_device,
+                                  pij_workspace_device, points_device, num_points, num_neighbors, add_one_way, one_way);
+        break;
+    case 3:
+        LaunchAttractiveForces<3>(gpu_opt, attr_forces, pij_device, pij_indices_device, pij_kl_weights_device,
+                                  pij_workspace_device, points_device, num_points, num_neighbors, add_one_way, one_way);
+        break;
+    default:
+        throw tsnecuda::Error("The attractive forces support 1, 2 or 3 dimensions.");
+    }
 }

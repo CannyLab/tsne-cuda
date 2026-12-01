@@ -1,8 +1,8 @@
 #ifndef NBODYFFT_H
 #define NBODYFFT_H
 
-#include <complex>
 #include <cufft.h>
+#include <map>
 #include <thrust/complex.h>
 #include "common.h"
 #include "options.h"
@@ -12,56 +12,94 @@
 namespace tsnecuda
 {
 
-void PrecomputeFFT2D(
-    cufftHandle &plan_kernel_tilde,
-    float x_max,
-    float x_min,
-    float y_max,
-    float y_min,
-    int n_boxes,
-    int n_interpolation_points,
-    thrust::device_vector<float> &box_lower_bounds_device,
-    thrust::device_vector<float> &box_upper_bounds_device,
-    thrust::device_vector<float> &kernel_tilde_device,
-    thrust::device_vector<thrust::complex<float>> &fft_kernel_tilde_device);
+// How FftRepulsion sizes its grid of boxes.
+struct FftGridOptions
+{
+    // Target box width in embedding units: each step uses enough boxes per
+    // dimension that none is wider, rounded up to a size cuFFT is fast at.
+    // With 0, every step uses fixed_boxes boxes per dimension.
+    float box_width = 0.0f;
+    int fixed_boxes = 130;
+    // Bounds on the number of boxes per dimension (0: none).
+    int min_boxes = 0;
+    int max_boxes = 0;
+};
 
-void NbodyFFT2D(
-    tsnecuda::GpuOptions &gpu_opt,
-    cufftHandle &plan_dft,
-    cufftHandle &plan_idft,
-    int N,
-    int n_terms,
-    int n_boxes,
-    int n_interpolation_points,
-    thrust::device_vector<thrust::complex<float>> &fft_kernel_tilde_device,
-    int n_total_boxes,
-    int total_interpolation_points,
-    float coord_min,
-    float box_width,
-    int n_fft_coeffs_half,
-    int n_fft_coeffs,
-    thrust::device_vector<float> &fft_input,
-    thrust::device_vector<thrust::complex<float>> &fft_w_coefficients,
-    thrust::device_vector<float> &fft_output,
-    thrust::device_vector<int> &point_box_idx_device,
-    thrust::device_vector<float> &x_in_box_device,
-    thrust::device_vector<float> &y_in_box_device,
-    thrust::device_vector<float> &points_device,
-    thrust::device_vector<float> &box_lower_bounds_device,
-    thrust::device_vector<float> &y_tilde_spacings_device,
-    thrust::device_vector<float> &denominator_device,
-    thrust::device_vector<float> &y_tilde_values,
-    // Used only when strict is set; they can be empty otherwise.
-    thrust::device_vector<int> &box_keys_device,
-    thrust::device_vector<int> &points_by_box_device,
-    thrust::device_vector<int> &box_start_device,
-    thrust::device_vector<float> &w_coefficients_device,
-    thrust::device_vector<float> &chargesQij_device,
-    thrust::device_vector<float> &x_interpolated_values_device,
-    thrust::device_vector<float> &y_interpolated_values_device,
-    thrust::device_vector<float> &potentialsQij_device,
-    // Accumulate in a fixed order, so the result is the same on every run.
-    const bool strict);
+// The repulsive forces of t-SNE in D = 1, 2 or 3 dimensions with FIt-SNE's
+// interpolation (Linderman et al., Nature Methods 2019). Each point's charges
+// are spread to the 3 interpolation nodes per dimension of its box, the grid
+// is convolved with the kernel (1 + r^2)^-2 by FFT, and the result is
+// interpolated back to the points. One set of kernels covers every D.
+template <int D>
+class FftRepulsion
+{
+public:
+    static constexpr int kInterpolationPoints = 3;
+    // The sums each point needs: of 1, of each coordinate, and of |y|^2.
+    static constexpr int kTerms = D + 2;
+
+    FftRepulsion(int num_points, bool strict, const FftGridOptions &grid);
+    ~FftRepulsion();
+    FftRepulsion(const FftRepulsion &) = delete;
+    FftRepulsion &operator=(const FftRepulsion &) = delete;
+
+    // Writes the unnormalized repulsive forces sum_j q_ij^2 (y_i - y_j) of
+    // the points (D x num_points: all of the first coordinates, then all of
+    // the second, ...) and returns Z = sum over i != j of q_ij, where
+    // q_ij = 1 / (1 + |y_i - y_j|^2).
+    float Compute(GpuOptions &gpu_opt, thrust::device_vector<float> &points,
+                  thrust::device_vector<float> &repulsive_forces);
+
+    // Boxes per dimension in the last Compute.
+    int boxes_per_dim() const { return n_boxes_; }
+
+    // GPU memory the grid takes with n_boxes boxes per dimension, including
+    // an estimate of cuFFT's work area.
+    static size_t GridBytes(int n_boxes, bool strict);
+
+    // The largest number of boxes per dimension whose grid fits in bytes.
+    static int MaxBoxesFor(size_t bytes, bool strict);
+
+private:
+    struct Plans
+    {
+        cufftHandle kernel, dft, idft;
+        long long last_used;
+    };
+    int BoxesFor(float extent) const;
+    void Resize(int n_boxes);
+    Plans &PlansFor(int n_boxes);
+
+    int num_points_;
+    bool strict_;
+    FftGridOptions grid_;
+    int n_boxes_ = 0;
+    long long steps_ = 0;
+    std::map<int, Plans> plans_;
+
+    // Per point
+    thrust::device_vector<float> charges_;        // N x kTerms
+    thrust::device_vector<float> potentials_;     // N x kTerms
+    thrust::device_vector<float> normalization_;  // N
+    thrust::device_vector<int> point_box_idx_;    // N
+    thrust::device_vector<float> in_box_;         // D x N, position in the box in [0, 1]
+    thrust::device_vector<float> interpolated_;   // D x 3 x N Lagrange weights
+    // Strict mode: the points sorted by box, and where each box starts
+    thrust::device_vector<int> box_keys_;
+    thrust::device_vector<int> points_by_box_;
+    thrust::device_vector<int> box_start_;
+    // Per grid size
+    thrust::device_vector<float> w_coefficients_; // nodes x kTerms
+    thrust::device_vector<float> y_tilde_;        // nodes x kTerms
+    thrust::device_vector<float> kernel_tilde_;
+    thrust::device_vector<thrust::complex<float>> fft_kernel_tilde_;
+    thrust::device_vector<float> fft_input_;
+    thrust::device_vector<thrust::complex<float>> fft_w_coefficients_;
+    thrust::device_vector<float> fft_output_;
+    // Lagrange interpolation nodes in [0, 1] and their denominators
+    thrust::device_vector<float> y_tilde_spacings_;
+    thrust::device_vector<float> denominator_;
+};
 
 } // namespace tsnecuda
 

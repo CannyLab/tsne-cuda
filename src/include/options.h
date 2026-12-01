@@ -63,6 +63,7 @@ namespace tsnecuda
         /*NECESSARY*/ float *points = nullptr;
         /*NECESSARY*/ int num_points = 0;
         /*NECESSARY*/ int num_dims = 0;
+        int num_components = 2; // Dimensions of the embedding: 1, 2 or 3
 
         // Algorithm options
         float perplexity = 30.0f;
@@ -182,6 +183,8 @@ namespace tsnecuda
             if (this->num_dims == 0)
                 return false;
             if (this->num_snapshots < 2 && this->return_style == RETURN_STYLE::SNAPSHOT)
+                return false;
+            if (this->num_components < 1 || this->num_components > 3)
                 return false;
 
             // Perhaps in the future this will be more exciting

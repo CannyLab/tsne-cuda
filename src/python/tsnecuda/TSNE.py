@@ -103,8 +103,8 @@ TsneConfig = namedtuple(
      'post_exaggeration_momentum', 'theta', 'epssq', 'min_gradient_norm', 'initialization_type',
      'preinit_data', 'dump_points', 'dump_file', 'dump_interval', 'use_interactive',
      'viz_server', 'viz_timeout', 'verbosity', 'print_interval', 'gpu_device', 'return_style',
-     'num_snapshots', 'distance_metric', 'strict', 'symmetric', 'kl_divergence', 'error_message',
-     'error_message_size'])
+     'num_snapshots', 'distance_metric', 'strict', 'symmetric', 'num_components', 'kl_divergence',
+     'error_message', 'error_message_size'])
 
 
 class TSNE(object):
@@ -295,6 +295,7 @@ class TSNE(object):
             distance_metric=c_int,
             strict=c_bool,
             symmetric=c_bool,
+            num_components=c_int,
             kl_divergence=N.ctypeslib.ndpointer(
                 N.float32, ndim=1, flags='ALIGNED, C_CONTIGUOUS, WRITEABLE'),
             error_message=N.ctypeslib.ndpointer(
@@ -414,6 +415,7 @@ class TSNE(object):
             distance_metric=c_int(self.metric),
             strict=c_bool(self.strict),
             symmetric=c_bool(self.symmetric),
+            num_components=c_int(self.n_components),
             kl_divergence=self._kl_divergence,
             error_message=self._error_message,
             error_message_size=c_int(self._error_message.size),

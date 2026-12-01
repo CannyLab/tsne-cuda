@@ -51,6 +51,7 @@ extern "C"
                       int distance_metric,
                       bool strict,
                       bool symmetric,
+                      int num_components,
                       float *kl_divergence,
                       char *error_message,
                       int error_message_size);
