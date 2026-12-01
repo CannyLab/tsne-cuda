@@ -22,19 +22,14 @@ namespace tsnecuda
 // entry (i, j). Up to 3.0 the symmetrized P had both entries; 3.0 to 4.2
 // dropped this attraction, which broke clusters into islands (#138).
 //
-// By default ComputeAttractiveForcesV3 adds it to point j with atomicAdd. In
-// strict mode it uses this structure, built once by BuildOneWayEntries, to
-// add it in a fixed order: the one-way entries grouped by j, in chunks of at
-// most kOneWayChunkSize entries. With symmetric off, it is left out.
+// BuildOneWayEntries lists the one-way entries grouped by j, once, so that
+// ComputeAttractiveForces can add them to point j without atomics. With
+// symmetric off, they are left out.
 struct OneWayEntries
 {
-    thrust::device_vector<int> source;             // i of each entry, grouped by j
-    thrust::device_vector<float> pij;              // P_ij of each entry
-    thrust::device_vector<int> chunk_target;       // j of each chunk
-    thrust::device_vector<int> chunk_begin;        // first entry of each chunk
-    thrust::device_vector<int> chunk_end;          // one past its last entry
-    thrust::device_vector<int> target_chunk_start; // num_points + 1: chunks of each j
-    thrust::device_vector<float> chunk_forces;     // per chunk, one dimension after another
+    thrust::device_vector<int> source;       // i of each entry, grouped by j
+    thrust::device_vector<float> pij;        // P_ij of each entry
+    thrust::device_vector<int> target_start; // num_points + 1: where each j's entries start
 };
 
 void BuildOneWayEntries(
@@ -43,25 +38,22 @@ void BuildOneWayEntries(
     thrust::device_vector<int> &pij_indices_device,
     thrust::device_vector<uint8_t> &pij_kl_weights_device,
     const int num_points,
-    const int num_neighbors,
-    const int num_components);
+    const int num_neighbors);
 
-// The attractive forces of the points (num_components x num_points, one
-// dimension after another), added to attr_forces.
-void ComputeAttractiveForcesV3(
-    tsnecuda::GpuOptions &gpu_opt,
+// Writes the attractive forces of the points (num_components x num_points, one
+// dimension after another) to attr_forces: each point's own entries, and with
+// one_way (not null) the one-way entries that list it. packed_points is a
+// workspace of 4 * num_points floats.
+void ComputeAttractiveForces(
     thrust::device_vector<float> &attr_forces,
     thrust::device_vector<float> &pij_device,
     thrust::device_vector<int> &pij_indices_device,
-    thrust::device_vector<uint8_t> &pij_kl_weights_device,
-    thrust::device_vector<float> &pij_workspace_device,
     thrust::device_vector<float> &points_device,
+    thrust::device_vector<float> &packed_points,
     const int num_points,
     const int num_neighbors,
     const int num_components,
-    const bool strict,
-    const bool symmetric,
-    OneWayEntries &one_way);
+    const OneWayEntries *one_way);
 
 } // namespace tsnecuda
 

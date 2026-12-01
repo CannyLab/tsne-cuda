@@ -5,6 +5,9 @@
 
 #include "include/fit_tsne.h"
 #include <chrono>
+#include <cstdlib>
+#include <memory>
+#include <string>
 
 #define START_IL_TIMER() start = std::chrono::high_resolution_clock::now();
 #define END_IL_TIMER(x)                                                             \
@@ -16,6 +19,24 @@
 
 namespace
 {
+
+// Up to this many points (index: dimensions), summing the repulsion over
+// every pair is faster than the FFT approximation on an RTX 4090.
+constexpr int kDirectMaxPoints[4] = {0, 25000, 20000, 25000};
+
+// Whether to sum the repulsion over every pair. TSNE_REPULSION=direct or fft
+// overrides the choice, for tuning and testing.
+bool UseDirectRepulsion(int num_components, int num_points)
+{
+    if (const char *v = std::getenv("TSNE_REPULSION"))
+    {
+        if (std::string(v) == "direct")
+            return true;
+        if (std::string(v) == "fft")
+            return false;
+    }
+    return num_points <= kDirectMaxPoints[num_components];
+}
 
 // t-SNE into D dimensions. The embedding is D x num_points: all of the first
 // coordinates, then all of the second, and so on.
@@ -149,20 +170,20 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
     thrust::device_vector<uint8_t> pij_kl_weights_device(num_points * num_neighbors);
     tsnecuda::util::SymmetrizeMatrixV2(pij_device, pij_kl_weights_device, pij_non_symmetric_device,
                                        pij_indices_device, num_points, num_neighbors);
-    // For applying one-way entries to their other point in strict mode
+    // For applying one-way entries to their other point
     tsnecuda::OneWayEntries one_way;
-    if (opt.strict && opt.symmetric)
+    if (opt.symmetric)
         tsnecuda::BuildOneWayEntries(one_way, pij_device, pij_indices_device, pij_kl_weights_device,
-                                     num_points, num_neighbors, D);
+                                     num_points, num_neighbors);
 
     // Clean up memory
     pij_non_symmetric_device.clear();
     pij_non_symmetric_device.shrink_to_fit();
 
     // Declare memory
-    thrust::device_vector<float> pij_workspace_device(num_points * num_neighbors * D);
     thrust::device_vector<float> repulsive_forces_device(opt.num_points * D, 0);
     thrust::device_vector<float> attractive_forces_device(opt.num_points * D, 0);
+    thrust::device_vector<float> packed_points_device(opt.num_points * 4);
     thrust::device_vector<float> gains_device(opt.num_points * D, 1);
     thrust::device_vector<float> old_forces_device(opt.num_points * D, 0); // for momentum
 
@@ -236,11 +257,15 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
         std::cout << "done.\nInitializing CUDA memory... " << std::flush;
     }
 
-    // The repulsive forces, with FIt-SNE's interpolation on a grid of 130
-    // boxes per dimension
-    tsnecuda::FftGridOptions grid;
-    grid.fixed_boxes = 130;
-    tsnecuda::FftRepulsion<D> repulsion(num_points, opt.strict, grid);
+    // The repulsive forces: summed over every pair of points for small inputs,
+    // where that is faster, and otherwise with FIt-SNE's interpolation on a
+    // grid that follows the embedding's extent.
+    const bool direct = UseDirectRepulsion(D, num_points);
+    std::unique_ptr<tsnecuda::FftRepulsion<D>> repulsion;
+    thrust::device_vector<float> row_sums_device(direct ? num_points : 0);
+    if (!direct)
+        repulsion.reset(new tsnecuda::FftRepulsion<D>(num_points,
+                                                      tsnecuda::FftRepulsion<D>::DefaultGrid(num_points)));
 
     // Dump file
     float *host_ys = nullptr;
@@ -308,7 +333,10 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
     auto compute_repulsive_forces = [&]() -> float
     {
         START_IL_TIMER();
-        const float z = repulsion.Compute(gpu_opt, points_device, repulsive_forces_device);
+        const float z = direct
+                            ? tsnecuda::DirectRepulsion(points_device, repulsive_forces_device, row_sums_device,
+                                                        num_points, D)
+                            : repulsion->Compute(gpu_opt, points_device, repulsive_forces_device);
         END_IL_TIMER(_time_repulsion);
         return z;
     };
@@ -340,19 +368,15 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
         START_IL_TIMER();
 
         // Calculate Attractive Forces
-        tsnecuda::ComputeAttractiveForcesV3(gpu_opt,
-                                            attractive_forces_device,
-                                            pij_device,
-                                            pij_indices_device,
-                                            pij_kl_weights_device,
-                                            pij_workspace_device,
-                                            points_device,
-                                            num_points,
-                                            num_neighbors,
-                                            D,
-                                            opt.strict,
-                                            opt.symmetric,
-                                            one_way);
+        tsnecuda::ComputeAttractiveForces(attractive_forces_device,
+                                          pij_device,
+                                          pij_indices_device,
+                                          points_device,
+                                          packed_points_device,
+                                          num_points,
+                                          num_neighbors,
+                                          D,
+                                          opt.symmetric ? &one_way : nullptr);
 
         END_IL_TIMER(_time_attr);
         START_IL_TIMER();
@@ -384,9 +408,6 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
         float grad_norm = 0.0f;
         if (need_grad_norm)
             grad_norm = tsnecuda::util::L2NormDeviceVector(old_forces_device);
-
-        cudaMemsetAsync(thrust::raw_pointer_cast(attractive_forces_device.data()), 0,
-                        attractive_forces_device.size() * sizeof(float));
 
         if (opt.min_gradient_norm > 0.0f && grad_norm < opt.min_gradient_norm)
         {

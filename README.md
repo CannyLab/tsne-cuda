@@ -46,10 +46,10 @@ You can run it as follows:
 
 ```
 from tsnecuda import TSNE
-X_embedded = TSNE(n_components=2, perplexity=15, learning_rate=10).fit_transform(X)
+X_embedded = TSNE(n_components=2, perplexity=15).fit_transform(X)
 ```
 
-We only support `n_components=2`. We currently have no plans to support more dimensions as this requires significant changes to the code to accomodate.
+`n_components` can be 1, 2 or 3. The default `learning_rate='auto'` scales the learning rate with the number of points, as FIt-SNE and openTSNE do.
 
 For more information on running the library, or using it as a C++ library, see the [Python usage](https://github.com/CannyLab/tsne-cuda/wiki/Basic-Usage:-Python) or [C++ Usage](https://github.com/CannyLab/tsne-cuda/wiki/Basic-Usage:-Cxx) sections of the wiki.
 

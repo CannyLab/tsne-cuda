@@ -25,6 +25,7 @@
 #include "include/kernels/perplexity_search.h"
 #include "include/kernels/nbodyfft.h"
 #include "include/kernels/kl_divergence.h"
+#include "include/kernels/exact_repulsion.h"
 
 #ifndef NO_ZMQ
     #include <zmq.hpp>

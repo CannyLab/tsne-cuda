@@ -89,6 +89,71 @@ def _load_library(package_dir):
     return _lib
 
 
+def _repulsion(Y, method='fft', box_width=0.0, boxes=0, device=0):
+    """For testing: t-SNE's repulsive forces on an embedding.
+
+    Y is an (n_points, n_components) array with 1 to 3 components. Returns
+    (forces, Z, boxes): the unnormalized forces sum_j q_ij^2 (y_i - y_j) as an
+    (n_points, n_components) array, Z = sum over i != j of q_ij, where
+    q_ij = 1 / (1 + |y_i - y_j|^2), and the FFT grid's boxes per dimension.
+    method='fft' uses the FFT approximation t-SNE uses: boxes > 0 fixes the
+    boxes per dimension, box_width > 0 sets the box width, and otherwise the
+    grid is t-SNE's default.
+    method='exact' sums over every pair of points, in double, and
+    method='direct' in float, as t-SNE does for small inputs.
+    """
+    lib = _load_library(os.path.dirname(__file__))
+    Y = N.require(Y, N.float32, ['F_CONTIGUOUS', 'ALIGNED'])
+    if Y.ndim != 2 or not 1 <= Y.shape[1] <= 3:
+        raise ValueError('Y has to have shape (n_points, n_components) with 1 to 3 components.')
+    if method not in ('fft', 'exact', 'direct'):
+        raise ValueError("method has to be 'fft', 'exact' or 'direct'.")
+    forces = N.zeros(Y.shape, dtype=N.float32, order='F')
+    z = N.zeros(1, dtype=N.float64)
+    boxes_used = N.zeros(1, dtype=N.int32)
+    error_message = N.zeros(4096, dtype=N.uint8)
+    function = lib.pymodule_repulsion
+    function.restype = c_int
+    function.argtypes = [
+        N.ctypeslib.ndpointer(N.float32, ndim=2, flags='ALIGNED, F_CONTIGUOUS'), c_int, c_int, c_int,
+        c_float, c_int,
+        N.ctypeslib.ndpointer(N.float32, ndim=2, flags='ALIGNED, F_CONTIGUOUS, WRITEABLE'),
+        N.ctypeslib.ndpointer(N.float64, ndim=1, flags='ALIGNED, C_CONTIGUOUS, WRITEABLE'),
+        N.ctypeslib.ndpointer(N.int32, ndim=1, flags='ALIGNED, C_CONTIGUOUS, WRITEABLE'),
+        c_int,
+        N.ctypeslib.ndpointer(N.uint8, ndim=1, flags='ALIGNED, C_CONTIGUOUS, WRITEABLE'),
+        c_int]
+    code = {'fft': 0, 'exact': 2, 'direct': 3}[method]
+    if function(Y, Y.shape[0], Y.shape[1], code, float(box_width), int(boxes), forces, z, boxes_used,
+                int(device), error_message, error_message.size) != 0:
+        message = error_message.tobytes().split(b'\0', 1)[0]
+        raise RuntimeError('tsnecuda: ' + message.decode('utf-8', 'replace'))
+    return forces, float(z[0]), int(boxes_used[0])
+
+
+def _knn(X, k, device=0):
+    """For testing: the k nearest neighbors of each row of X as t-SNE finds
+    them, as (indices, squared distances), each of shape (n_points, k)."""
+    lib = _load_library(os.path.dirname(__file__))
+    X = N.require(X, N.float32, ['C_CONTIGUOUS', 'ALIGNED'])
+    indices = N.zeros((X.shape[0], k), dtype=N.int64)
+    distances = N.zeros((X.shape[0], k), dtype=N.float32)
+    error_message = N.zeros(4096, dtype=N.uint8)
+    function = lib.pymodule_knn
+    function.restype = c_int
+    function.argtypes = [
+        N.ctypeslib.ndpointer(N.float32, ndim=2, flags='ALIGNED, C_CONTIGUOUS'), c_int, c_int, c_int, c_int,
+        N.ctypeslib.ndpointer(N.int64, ndim=2, flags='ALIGNED, C_CONTIGUOUS, WRITEABLE'),
+        N.ctypeslib.ndpointer(N.float32, ndim=2, flags='ALIGNED, C_CONTIGUOUS, WRITEABLE'),
+        N.ctypeslib.ndpointer(N.uint8, ndim=1, flags='ALIGNED, C_CONTIGUOUS, WRITEABLE'),
+        c_int]
+    if function(X, X.shape[0], X.shape[1], k, int(device), indices, distances, error_message,
+                error_message.size) != 0:
+        message = error_message.tobytes().split(b'\0', 1)[0]
+        raise RuntimeError('tsnecuda: ' + message.decode('utf-8', 'replace'))
+    return indices, distances
+
+
 def ord_string(s):
     b = bytearray()
     arr = b.extend(map(ord, s))
@@ -113,7 +178,7 @@ class TSNE(object):
                  n_components=2,
                  perplexity=30.0,
                  early_exaggeration=12.0,
-                 learning_rate=200.0,
+                 learning_rate='auto',
                  num_neighbors=32,
                  force_magnify_iters=250,
                  pre_momentum=0.5,
@@ -143,16 +208,22 @@ class TSNE(object):
                  symmetric=True):
         """Initialization method for barnes hut T-SNE class.
 
+        n_components: the dimensions of the embedding, 1, 2 or 3.
+
+        learning_rate: a number, or 'auto' (the default), which is
+        max(200, n_points / early_exaggeration), as in FIt-SNE and openTSNE
+        (Belkina et al., 2019). Up to 4.2 the default was 200, which leaves
+        large embeddings unconverged after the default 1000 iterations.
+
         random_seed: an integer from 0 to 2**32 - 1, or None. With a seed,
         fit_transform starts from a random layout drawn from that seed, and
-        (with strict on) repeated runs give the same embedding for the same
-        data on the same GPU model, with the same tsnecuda and FAISS builds.
-        With None, the starting layout is different on every run.
+        repeated runs give the same embedding for the same data on the same
+        GPU model, with the same tsnecuda and FAISS builds. With None, the
+        starting layout is different on every run.
 
-        strict: whether to add up forces in a fixed order, so that runs from
-        the same starting layout give the same embedding. The default, None,
-        turns it on when random_seed is set. Without it, the GPU adds forces
-        in whatever order its threads run, which can be faster.
+        strict: has no effect, and is kept for compatibility. In 4.2.1 it
+        added up forces in a fixed order, which was off by default for speed;
+        since 4.3 every run adds them up in a fixed order, and is as fast.
 
         perplexity: the effective number of neighbors each point's
         similarities spread over. It has to be below num_neighbors - 1 (the
@@ -175,9 +246,8 @@ class TSNE(object):
 
         # Initialize the variables
         self.n_components = int(n_components)
-        if self.n_components != 2:
-            raise NotImplementedError('The current fit-tsne implementation does not support '
-                                      'projection into dimensions other than 2 for now.')
+        if self.n_components not in (1, 2, 3):
+            raise ValueError('n_components has to be 1, 2 or 3.')
         if metric in ('euclidean', 'L2'):
             self.metric = 1
         elif metric == 'innerproduct':
@@ -200,7 +270,12 @@ class TSNE(object):
                                       "Please use init='random' for now.")
 
         self.perplexity = float(perplexity)
-        self.learning_rate = float(learning_rate)
+        if isinstance(learning_rate, str):
+            if learning_rate != 'auto':
+                raise ValueError("learning_rate has to be a number or 'auto'.")
+            self.learning_rate = 'auto'
+        else:
+            self.learning_rate = float(learning_rate)
         self.early_exaggeration = float(early_exaggeration)
         self.iterations = int(n_iter)
         self.iterations_no_progress = int(n_iter_without_progress)
@@ -255,9 +330,10 @@ class TSNE(object):
         # error message.
         self._lib.pymodule_tsne.restype = c_int
         tsne_argtypes = TsneConfig(
-            # An (n, 2) array in Fortran order, or (num_snapshots, 2, n) in C
-            # order for snapshots: either way each embedding is all the x
-            # coordinates, then all the y coordinates.
+            # An (n, n_components) array in Fortran order, or
+            # (num_snapshots, n_components, n) in C order for snapshots: either
+            # way each embedding is all the first coordinates, then all the
+            # second coordinates, and so on.
             result=N.ctypeslib.ndpointer(N.float32, flags='ALIGNED, WRITEABLE'),
             points=N.ctypeslib.ndpointer(
                 N.float32, ndim=2, flags='ALIGNED, CONTIGUOUS'),
@@ -312,12 +388,14 @@ class TSNE(object):
             X {array} -- Input array, shape: (n_points, n_dimensions)
 
         Keyword Arguments:
-            y {None} -- The initialization to use for the T-SNE (default: {None})
+            y {None} -- The starting layout, shape (n_points, n_components)
+                (default: {None})
 
         Returns:
-            The embedding, shape (n_points, 2). With return_style='snapshots',
-            shape (num_snapshots, n_points, 2): the embedding at evenly spaced
-            iterations from the first, ending with the final embedding.
+            The embedding, shape (n_points, n_components). With
+            return_style='snapshots', shape (num_snapshots, n_points,
+            n_components): the embedding at evenly spaced iterations from the
+            first, ending with the final embedding.
         """
 
         # Setup points/embedding requirements
@@ -339,6 +417,10 @@ class TSNE(object):
                                    dtype=N.float32)
         else:
             self._result = N.zeros((X.shape[0], self.n_components), dtype=N.float32, order='F')
+
+        if y is not None and N.shape(y) != (X.shape[0], self.n_components):
+            raise ValueError('The starting layout has shape %s; it has to be (%d, %d).'
+                             % (N.shape(y), X.shape[0], self.n_components))
 
         # Handle Initialization
         if y is None and self.random_seed is not None:
@@ -373,11 +455,17 @@ class TSNE(object):
             raise RuntimeError('tsnecuda: ' + message.decode('utf-8', 'replace'))
         self.kl_divergence_ = float(self._kl_divergence[0])
         if self.return_style == 1:
-            # Shape (num_snapshots, n_samples, 2); the last is the final embedding.
+            # Shape (num_snapshots, n_samples, n_components); the last is the
+            # final embedding.
             self.embedding = N.ascontiguousarray(self._result.transpose(0, 2, 1))
         else:
             self.embedding = self._result
         return self.embedding
+
+    def _learning_rate(self, n_points):
+        if self.learning_rate == 'auto':
+            return max(200.0, n_points / self.early_exaggeration)
+        return self.learning_rate
 
     def _construct_tsne_args(self, result_array, input_array):
         tsne_args = TsneConfig(
@@ -385,7 +473,7 @@ class TSNE(object):
             points=input_array,
             dims=input_array.ctypes.shape,
             perplexity=c_float(self.perplexity),
-            learning_rate=c_float(self.learning_rate),
+            learning_rate=c_float(self._learning_rate(input_array.shape[0])),
             early_exaggeration=c_float(self.early_exaggeration),
             magnitude_factor=c_float(self.magnitude_factor),
             num_neighbors=c_int(self.num_neighbors),

@@ -79,6 +79,14 @@ inline bool KernelSyncEnabled()
 #endif
 }
 
+// Shuffle down within groups of width lanes (a power of 2 up to 32), for
+// both CUDA and HIP. All lanes of the warp must take part.
+#if defined(__HIP_PLATFORM_AMD__)
+#define TSNE_SHFL_DOWN(value, delta, width) __shfl_down((value), (delta), (width))
+#else
+#define TSNE_SHFL_DOWN(value, delta, width) __shfl_down_sync(0xffffffffu, (value), (delta), (width))
+#endif
+
 #define TSNE_MAYBE_SYNC()                            \
     do {                                            \
         if (KernelSyncEnabled())                    \

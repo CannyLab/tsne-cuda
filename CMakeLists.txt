@@ -268,6 +268,7 @@ set(SOURCES
     src/kernels/perplexity_search.cu
     src/kernels/nbodyfft.cu
     src/kernels/kl_divergence.cu
+    src/kernels/exact_repulsion.cu
 
     # Method files
     src/ext/pymodule_ext.cu

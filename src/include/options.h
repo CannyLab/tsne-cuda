@@ -86,8 +86,9 @@ namespace tsnecuda
         // Distances
         faiss::MetricType distance_metric = faiss::METRIC_INNER_PRODUCT;
 
-        // Accumulate in a fixed order, so that runs with the same input and
-        // starting layout give the same embedding. Off by default for speed.
+        // No longer has an effect: since 4.3 every run accumulates in a fixed
+        // order, so runs with the same input and starting layout give the
+        // same embedding. Kept for compatibility.
         bool strict = false;
 
         // Apply each one-way neighbor entry to both of its points, as in the
