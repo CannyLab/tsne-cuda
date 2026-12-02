@@ -20,11 +20,12 @@ double ExactRepulsion(thrust::device_vector<float> &points,
 
 // The same sums in float, for t-SNE on inputs small enough that summing over
 // every pair is faster than the FFT approximation, with Z written to z on the
-// GPU. row_sums (num_points values) and partials are workspaces. The result
-// is the same on every run.
+// GPU. row_sums (num_points values), workspace and partials are workspaces.
+// The result is the same on every run.
 void DirectRepulsion(thrust::device_vector<float> &points,
                      thrust::device_vector<float> &repulsive_forces,
                      thrust::device_vector<float> &row_sums,
+                     thrust::device_vector<float> &workspace,
                      thrust::device_vector<float> &partials,
                      float *z,
                      const int num_points,

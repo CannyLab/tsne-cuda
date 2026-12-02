@@ -22,7 +22,7 @@ namespace
 
 // Up to this many points (index: dimensions), summing the repulsion over
 // every pair is faster than the FFT approximation on an RTX 4090.
-constexpr int kDirectMaxPoints[4] = {0, 25000, 20000, 25000};
+constexpr int kDirectMaxPoints[4] = {0, 25000, 25000, 30000};
 
 // Whether to sum the repulsion over every pair. TSNE_REPULSION=direct or fft
 // overrides the choice, for tuning and testing.
@@ -425,14 +425,14 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
     // normalization Z = sum over i != j of 1 / (1 + |y_i - y_j|^2), which
     // stays on the GPU: the host only reads it to print or at the end.
     thrust::device_vector<float> z_device(1);
-    thrust::device_vector<float> sum_partials_device;
+    thrust::device_vector<float> sum_partials_device, direct_workspace_device;
     float *z = thrust::raw_pointer_cast(z_device.data());
     auto compute_repulsive_forces = [&]()
     {
         START_IL_TIMER();
         if (direct)
             tsnecuda::DirectRepulsion(points_device, repulsive_forces_device, row_sums_device,
-                                      sum_partials_device, z, num_points, D);
+                                      direct_workspace_device, sum_partials_device, z, num_points, D);
         else
             repulsion->Compute(gpu_opt, points_device, repulsive_forces_device, z);
         END_IL_TIMER(_time_repulsion);

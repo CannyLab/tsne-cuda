@@ -202,8 +202,8 @@ int pymodule_repulsion(float *points,
         }
         else if (method == 3)
         {
-            thrust::device_vector<float> row_sums(num_points), partials, z_device(1);
-            tsnecuda::DirectRepulsion(points_device, forces_device, row_sums, partials,
+            thrust::device_vector<float> row_sums(num_points), workspace, partials, z_device(1);
+            tsnecuda::DirectRepulsion(points_device, forces_device, row_sums, workspace, partials,
                                       thrust::raw_pointer_cast(z_device.data()), num_points, num_components);
             *z = z_device[0];
         }
