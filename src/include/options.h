@@ -97,6 +97,12 @@ namespace tsnecuda
         // break into islands.
         bool symmetric = true;
 
+        // Precomputed neighbors (#109): with knn_indices set, the neighbor
+        // search is skipped, points holds each point's squared distances to
+        // its num_neighbors nearest neighbors (num_points x num_neighbors, the
+        // first being the point itself at 0), and knn_indices their indices.
+        const int64_t *knn_indices = nullptr;
+
         // Initialization
         TSNE_INIT initialization = TSNE_INIT::GAUSSIAN;
         float *preinit_data = nullptr;

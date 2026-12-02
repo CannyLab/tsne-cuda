@@ -173,8 +173,18 @@ void RunTsneD(tsnecuda::Options &opt, tsnecuda::GpuOptions &gpu_opt)
     thrust::device_vector<int64_t> knn_indices_long_device;
     thrust::device_vector<float> knn_squared_distances_device;
     std::vector<int> locality_order;
-    tsnecuda::util::KNearestNeighbors(gpu_opt, opt, knn_indices_long_device, knn_squared_distances_device,
-                                      high_dim_points, high_dim, num_points, num_neighbors, &locality_order);
+    if (opt.knn_indices != nullptr)
+    {
+        // Precomputed neighbors and squared distances (#109)
+        const long long num_entries = static_cast<long long>(num_points) * num_neighbors;
+        knn_indices_long_device.assign(opt.knn_indices, opt.knn_indices + num_entries);
+        knn_squared_distances_device.assign(opt.points, opt.points + num_entries);
+    }
+    else
+    {
+        tsnecuda::util::KNearestNeighbors(gpu_opt, opt, knn_indices_long_device, knn_squared_distances_device,
+                                          high_dim_points, high_dim, num_points, num_neighbors, &locality_order);
+    }
 
     // For large inputs, renumber the points in an order where neighbors are
     // mostly near each other in memory, from the neighbor search. The

@@ -154,6 +154,107 @@ def _knn(X, k, device=0):
     return indices, distances
 
 
+def _is_sparse(X):
+    try:
+        import scipy.sparse
+    except ImportError:
+        return False
+    return scipy.sparse.issparse(X)
+
+
+def _neighbors_from_dense(D, k):
+    # Each row's k - 1 nearest other points (in no particular order) after
+    # the point itself at distance 0. A block of rows at a time, to bound the
+    # memory.
+    n = D.shape[0]
+    indices = N.empty((n, k), dtype=N.int64)
+    distances = N.zeros((n, k), dtype=N.float32)
+    indices[:, 0] = N.arange(n)
+    block_rows = max(1, (1 << 25) // max(n, 1))
+    for start in range(0, n, block_rows):
+        stop = min(n, start + block_rows)
+        block = N.array(D[start:stop], dtype=N.float32)
+        if not N.isfinite(block).all() or (block < 0).any():
+            raise ValueError("With metric='precomputed', the distances have to be finite and non-negative.")
+        block[N.arange(stop - start), N.arange(start, stop)] = N.inf
+        if k > 1:
+            nearest = N.argpartition(block, k - 2, axis=1)[:, :k - 1]
+            indices[start:stop, 1:] = nearest
+            distances[start:stop, 1:] = N.take_along_axis(block, nearest, axis=1)
+    return indices, distances
+
+
+def _select_nearest(row_distances, row_cols, k):
+    # The k - 1 nearest of each row's entries (all of them if it has k - 1)
+    if row_distances.shape[1] > k - 1:
+        nearest = N.argpartition(row_distances, k - 2, axis=1)[:, :k - 1]
+        return N.take_along_axis(row_distances, nearest, axis=1), N.take_along_axis(row_cols, nearest, axis=1)
+    return row_distances, row_cols
+
+
+def _neighbors_from_sparse(S, k):
+    # Each row's k - 1 nearest stored neighbors (in no particular order) after
+    # the point itself at distance 0, or fewer if some row stores fewer, in
+    # which case every row uses that many.
+    S = S.tocsr()
+    n = S.shape[0]
+    data = N.asarray(S.data, dtype=N.float32)
+    if not N.isfinite(data).all() or (data < 0).any():
+        raise ValueError("With metric='precomputed', the distances have to be finite and non-negative.")
+    cols = S.indices
+    counts = N.diff(S.indptr)
+    rows = N.repeat(N.arange(n, dtype=cols.dtype), counts)
+    others = cols != rows
+    del rows
+    if not others.all():
+        data, cols = data[others], cols[others]
+        counts = N.bincount(N.repeat(N.arange(n), N.diff(S.indptr))[others], minlength=n)
+    del others
+    if counts.min() == 0:
+        raise ValueError("With metric='precomputed', every point needs at least one neighbor in the "
+                         "sparse distance matrix; point %d has none." % int(N.argmin(counts)))
+    k = min(k, int(counts.min()) + 1)
+    indices = N.empty((n, k), dtype=N.int64)
+    distances = N.zeros((n, k), dtype=N.float32)
+    indices[:, 0] = N.arange(n)
+    if k == 1:
+        return indices, distances
+    if counts.min() == counts.max():
+        # Every row stores the same number of neighbors, as from a k-nearest
+        # neighbor graph: the rows are views of the CSR arrays.
+        length = int(counts[0])
+        distances[:, 1:], indices[:, 1:] = _select_nearest(
+            data.reshape(n, length), cols.reshape(n, length), k)
+        return indices, distances
+    # Otherwise a group of rows with the same number of entries at a time
+    starts = N.concatenate(([0], N.cumsum(counts)[:-1]))
+    for length in N.unique(counts):
+        group = N.nonzero(counts == length)[0]
+        take = starts[group, None] + N.arange(length)
+        distances[group, 1:], indices[group, 1:] = _select_nearest(data[take], cols[take], k)
+    return indices, distances
+
+
+def _precomputed_neighbors(X, num_neighbors):
+    """The nearest neighbors of each point and their squared distances, as
+    (indices, squared distances), each (n_points, k), from a square matrix of
+    distances, dense or sparse. Each row starts with the point itself at
+    distance 0; the others are in no particular order."""
+    if len(X.shape) != 2 or X.shape[0] != X.shape[1]:
+        raise ValueError("With metric='precomputed', X has to be a square matrix of distances; "
+                         "its shape is %s." % (X.shape,))
+    k = min(num_neighbors, X.shape[0])
+    if _is_sparse(X):
+        indices, distances = _neighbors_from_sparse(X, k)
+    else:
+        indices, distances = _neighbors_from_dense(N.asarray(X), k)
+    # As scikit-learn does, the distances are squared, so Euclidean distances
+    # give the same P as metric='euclidean'.
+    distances = N.require(distances, N.float32, ['C_CONTIGUOUS', 'ALIGNED'])
+    N.square(distances, out=distances)
+    return N.require(indices, N.int64, ['C_CONTIGUOUS', 'ALIGNED']), distances
+
+
 def ord_string(s):
     b = bytearray()
     arr = b.extend(map(ord, s))
@@ -168,8 +269,8 @@ TsneConfig = namedtuple(
      'post_exaggeration_momentum', 'theta', 'epssq', 'min_gradient_norm', 'initialization_type',
      'preinit_data', 'dump_points', 'dump_file', 'dump_interval', 'use_interactive',
      'viz_server', 'viz_timeout', 'verbosity', 'print_interval', 'gpu_device', 'return_style',
-     'num_snapshots', 'distance_metric', 'strict', 'symmetric', 'num_components', 'kl_divergence',
-     'error_message', 'error_message_size'])
+     'num_snapshots', 'distance_metric', 'strict', 'symmetric', 'num_components', 'knn_indices',
+     'kl_divergence', 'error_message', 'error_message_size'])
 
 
 class TSNE(object):
@@ -210,6 +311,16 @@ class TSNE(object):
 
         n_components: the dimensions of the embedding, 1, 2 or 3.
 
+        metric: 'euclidean' (the default), 'innerproduct', or 'precomputed'
+        (#109): fit_transform then takes the distances between the points
+        instead of the points, as a square matrix, dense or scipy.sparse. A
+        sparse matrix only needs each point's distances to its nearest
+        neighbors, such as sklearn.neighbors.kneighbors_graph(X, k,
+        mode='distance') gives; if it stores fewer than num_neighbors - 1 for
+        some point, every point uses that many. As in scikit-learn, the
+        distances are squared, so Euclidean distances give the same result as
+        metric='euclidean'.
+
         learning_rate: a number, or 'auto' (the default), which is
         max(200, n_points / early_exaggeration), as in FIt-SNE and openTSNE
         (Belkina et al., 2019). Up to 4.2 the default was 200, which leaves
@@ -248,7 +359,8 @@ class TSNE(object):
         self.n_components = int(n_components)
         if self.n_components not in (1, 2, 3):
             raise ValueError('n_components has to be 1, 2 or 3.')
-        if metric in ('euclidean', 'L2'):
+        self.precomputed = metric == 'precomputed'
+        if metric in ('euclidean', 'L2', 'precomputed'):
             self.metric = 1
         elif metric == 'innerproduct':
             self.metric = 0
@@ -264,7 +376,7 @@ class TSNE(object):
         #     self.metric = 6
         else:
             raise NotImplementedError(
-                "Only 'euclidean' and 'innerproduct' metrics are currently supported.")
+                "Only the 'euclidean', 'innerproduct' and 'precomputed' metrics are currently supported.")
         if init not in ['random']:
             raise NotImplementedError("Non-Random initialization is not currently supported. "
                                       "Please use init='random' for now.")
@@ -372,6 +484,7 @@ class TSNE(object):
             strict=c_bool,
             symmetric=c_bool,
             num_components=c_int,
+            knn_indices=ctypes.c_void_p,
             kl_divergence=N.ctypeslib.ndpointer(
                 N.float32, ndim=1, flags='ALIGNED, C_CONTIGUOUS, WRITEABLE'),
             error_message=N.ctypeslib.ndpointer(
@@ -385,7 +498,11 @@ class TSNE(object):
         """Fit X into an embedded space and return that transformed output.
 
         Arguments:
-            X {array} -- Input array, shape: (n_points, n_dimensions)
+            X {array} -- Input array, shape: (n_points, n_dimensions). With
+                metric='precomputed', the distances between the points,
+                shape (n_points, n_points): a dense array, or a scipy.sparse
+                matrix that stores each point's distances to (at least)
+                num_neighbors - 1 of its nearest neighbors.
 
         Keyword Arguments:
             y {None} -- The starting layout, shape (n_points, n_components)
@@ -398,14 +515,26 @@ class TSNE(object):
             first, ending with the final embedding.
         """
 
-        # Setup points/embedding requirements
-        self.points = N.require(X, N.float32, ['CONTIGUOUS', 'ALIGNED'])
+        # Setup points/embedding requirements. With precomputed distances, the
+        # library gets each point's nearest neighbors and squared distances
+        # instead of the points, and skips its neighbor search.
+        if self.precomputed:
+            self._knn_indices, self.points = _precomputed_neighbors(X, self.num_neighbors)
+            neighbors = self._knn_indices.shape[1] - 1
+            if neighbors + 1 < min(self.num_neighbors, X.shape[0]):
+                warnings.warn(
+                    'The sparse distance matrix stores only %d neighbors for some points, so '
+                    'num_neighbors=%d is used instead of %d.'
+                    % (neighbors, neighbors + 1, self.num_neighbors), stacklevel=2)
+        else:
+            self._knn_indices = None
+            self.points = N.require(X, N.float32, ['CONTIGUOUS', 'ALIGNED'])
+            neighbors = min(self.num_neighbors, X.shape[0]) - 1
 
         # Each point's similarities spread over its num_neighbors - 1 nearest
         # other points (the first neighbor is the point itself). Spread evenly,
         # they have a perplexity of exactly that many, so a perplexity at least
         # that high cannot be reached, and every neighbor gets the same weight.
-        neighbors = min(self.num_neighbors, X.shape[0]) - 1
         if self.perplexity >= neighbors:
             warnings.warn(
                 'perplexity=%g cannot be reached with %d neighbors per point, so all of them get '
@@ -504,6 +633,7 @@ class TSNE(object):
             strict=c_bool(self.strict),
             symmetric=c_bool(self.symmetric),
             num_components=c_int(self.n_components),
+            knn_indices=self._knn_indices.ctypes.data_as(ctypes.c_void_p) if self._knn_indices is not None else None,
             kl_divergence=self._kl_divergence,
             error_message=self._error_message,
             error_message_size=c_int(self._error_message.size),

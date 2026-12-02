@@ -17,7 +17,10 @@ typedef SSIZE_T ssize_t;
 extern "C"
 {
     // Returns 0 on success. On an error it returns 1 and writes a message to
-    // error_message.
+    // error_message. With knn_indices not null, the neighbor search is
+    // skipped: points then holds each point's squared distances to its
+    // nearest neighbors (dims[0] points x dims[1] neighbors, the first being
+    // the point itself at 0), and knn_indices their indices.
     TSNECUDA_EXPORT int pymodule_tsne(float *result,
                       float *points,
                       ssize_t *dims,
@@ -52,6 +55,7 @@ extern "C"
                       bool strict,
                       bool symmetric,
                       int num_components,
+                      int64_t *knn_indices,
                       float *kl_divergence,
                       char *error_message,
                       int error_message_size);

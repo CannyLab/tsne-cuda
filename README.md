@@ -51,6 +51,8 @@ X_embedded = TSNE(n_components=2, perplexity=15).fit_transform(X)
 
 `n_components` can be 1, 2 or 3. The default `learning_rate='auto'` scales the learning rate with the number of points, as FIt-SNE and openTSNE do.
 
+With `metric='precomputed'`, `fit_transform` takes the distances between the points instead of the points: a square matrix, dense or `scipy.sparse`. A sparse matrix only needs each point's distances to its nearest neighbors, such as `sklearn.neighbors.kneighbors_graph(X, k, mode='distance')` gives. As in scikit-learn, the distances are squared.
+
 For more information on running the library, or using it as a C++ library, see the [Python usage](https://github.com/CannyLab/tsne-cuda/wiki/Basic-Usage:-Python) or [C++ Usage](https://github.com/CannyLab/tsne-cuda/wiki/Basic-Usage:-Cxx) sections of the wiki.
 
 # Citation

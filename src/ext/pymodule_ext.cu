@@ -49,6 +49,7 @@ int pymodule_tsne(float *result,
                   bool strict,
                   bool symmetric,
                   int num_components,
+                  int64_t *knn_indices,
                   float *kl_divergence,
                   char *error_message,
                   int error_message_size)
@@ -89,6 +90,11 @@ int pymodule_tsne(float *result,
         opt.strict = strict;
         opt.symmetric = symmetric;
         opt.num_components = num_components;
+        if (knn_indices != nullptr)
+        {
+            opt.knn_indices = knn_indices;
+            opt.num_neighbors = static_cast<int>(num_dims);
+        }
 
         // Set distance metric
         opt.distance_metric = faiss::MetricType(distance_metric);

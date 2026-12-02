@@ -343,6 +343,46 @@ def test_repulsion_matches_exact(n_components):
     assert z == pytest.approx(exact_z, rel=1e-5)
 
 
+def test_precomputed_distances():
+    # metric='precomputed' (#109). Euclidean distances, squared as in
+    # scikit-learn, give the same neighbors and P as metric='euclidean'.
+    from sklearn.metrics import pairwise_distances
+    from sklearn.neighbors import kneighbors_graph
+    X, _ = _digits()
+    model = TSNE(metric="precomputed", random_seed=0)
+    Y = model.fit_transform(pairwise_distances(X))
+    _check_digits(_digits_metrics(Y))
+    reference = TSNE(random_seed=0)
+    reference.fit_transform(X)
+    assert model.kl_divergence_ == pytest.approx(reference.kl_divergence_, rel=0.02)
+
+    # A sparse graph of each point's nearest neighbors
+    graph = kneighbors_graph(X, 40, mode="distance")
+    _check_digits(_digits_metrics(TSNE(metric="precomputed", random_seed=0).fit_transform(graph)))
+    # With fewer neighbors stored than num_neighbors - 1, every point uses
+    # that many.
+    with pytest.warns(UserWarning, match="num_neighbors=16"):
+        Y = TSNE(metric="precomputed", perplexity=5, random_seed=0).fit_transform(
+            kneighbors_graph(X, 15, mode="distance"))
+    assert np.isfinite(Y).all()
+
+
+def test_precomputed_errors():
+    from sklearn.metrics import pairwise_distances
+    from sklearn.neighbors import kneighbors_graph
+    X, _ = _digits()
+    with pytest.raises(ValueError, match="square"):
+        TSNE(metric="precomputed").fit_transform(X)
+    D = pairwise_distances(X[:500])
+    D[3, 4] = -1
+    with pytest.raises(ValueError, match="non-negative"):
+        TSNE(metric="precomputed").fit_transform(D)
+    graph = kneighbors_graph(X[:500], 40, mode="distance").tolil()
+    graph[7, :] = 0
+    with pytest.raises(ValueError, match="point 7 has none"):
+        TSNE(metric="precomputed").fit_transform(graph.tocsr())
+
+
 def test_learning_rate_auto():
     assert TSNE()._learning_rate(1000) == 200
     assert TSNE()._learning_rate(120000) == 10000
