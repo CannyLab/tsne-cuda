@@ -24,10 +24,10 @@ void ApplyForces(
                     thrust::device_vector<float> &gains,
                     thrust::device_vector<float> &old_forces,
                     const float eta,
-                    const float normalization,
+                    const float *normalization, // Z, on the GPU
                     const float momentum,
                     const float exaggeration,
-                    const int num_points,
+                    const int num_values, // num_points * num_components
                     const int num_blocks
             );
 }

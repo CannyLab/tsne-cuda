@@ -19,9 +19,12 @@
 #include <faiss/gpu/GpuIndexIVFPQ.h>
 #include <faiss/gpu/StandardGpuResources.h>
 #include <faiss/gpu/GpuCloner.h>
+#include <faiss/gpu/GpuDistance.h>
+#include <faiss/Clustering.h>
 
 // CXX Includes
 #include <stdint.h>
+#include <vector>
 
 // Local Includes
 #include "include/common.h"
@@ -90,10 +93,16 @@ void PairwiseDistance(cublasHandle_t &handle,
 * @param num_points The number of input points
 * @param K The number of nearest neighbors to return. If >=1024, this function uses the CPU instead of the GPU
 */
-void KNearestNeighbors(tsnecuda::GpuOptions &gpu_opt, tsnecuda::Options &base_opt, int64_t *indices, float *distances,
+// The num_near_neighbors nearest neighbors of each point (the first is the
+// point itself, at distance 0) and their squared distances, on the GPU. For
+// large inputs, locality_order (if not null) gets an order of the points in
+// which neighbors are mostly near each other; otherwise it is left empty.
+void KNearestNeighbors(tsnecuda::GpuOptions &gpu_opt, tsnecuda::Options &base_opt,
+                       thrust::device_vector<int64_t> &indices, thrust::device_vector<float> &distances,
                        const float *const points,
                        const int num_dims, const int num_points,
-                       const int num_near_neighbots);
+                       const int num_near_neighbors,
+                       std::vector<int> *locality_order = nullptr);
 
 __global__ void PostprocessNeighborIndicesKernel(
     volatile int *__restrict__ indices,

@@ -1,8 +1,8 @@
 """GPU tests of embedding quality.
 
-Most tests check quality metrics rather than exact values: a run is bitwise
-reproducible only in strict mode (on by default with a random_seed), and only
-on the same GPU model. They need a GPU and scikit-learn. Run them with
+Most tests check quality metrics rather than exact values: a run with a
+random_seed is bitwise reproducible, but only on the same GPU model. They need
+a GPU and scikit-learn. Run them with
 
     python -m pytest -v build/python/tsnecuda/test
 
@@ -28,10 +28,14 @@ from sklearn.neighbors import KNeighborsClassifier  # noqa: E402
 from threadpoolctl import threadpool_limits  # noqa: E402
 
 from tsnecuda import TSNE  # noqa: E402
+from tsnecuda.TSNE import _repulsion  # noqa: E402
 
 TRUSTWORTHINESS_MIN = 0.97
 KNN_ACCURACY_MIN = 0.95
 SKLEARN_TRUSTWORTHINESS_GAP = 0.02
+# The FFT grid's force error against exact sums: its boxes are 0.5 wide in
+# 1D, 0.75 in 2D and 2 in 3D, chosen for speed.
+REPULSION_ERROR_MAX = {1: 0.01, 2: 0.01, 3: 0.1}
 
 
 def _digits():
@@ -159,21 +163,22 @@ def test_blobs_clusters_cpu_neighbors():
     assert _blobs_ari(10000, num_neighbors=1024) >= 0.9
 
 
-def test_random_seed_reproducible():
+@pytest.mark.parametrize("n_components", [1, 2, 3])
+def test_random_seed_reproducible(n_components):
     # #44, #129: the same seed gives the same embedding, a different one not.
     X, _ = _digits()
-    first = TSNE(perplexity=30, random_seed=7)
+    first = TSNE(n_components=n_components, perplexity=30, random_seed=7)
     a = first.fit_transform(X)
-    second = TSNE(perplexity=30, random_seed=7)
+    second = TSNE(n_components=n_components, perplexity=30, random_seed=7)
     b = second.fit_transform(X)
-    c = TSNE(perplexity=30, random_seed=8).fit_transform(X)
+    c = TSNE(n_components=n_components, perplexity=30, random_seed=8).fit_transform(X)
     assert np.array_equal(a, b)
     assert first.kl_divergence_ == second.kl_divergence_
     assert not np.array_equal(a, c)
 
 
 def test_strict_with_initial_layout():
-    # Without a seed, strict=True makes runs from the same layout identical.
+    # Runs from the same starting layout are identical.
     X, _ = _digits()
     start = np.asfortranarray(
         1e-4 * np.random.RandomState(0).standard_normal((X.shape[0], 2)),
@@ -184,9 +189,14 @@ def test_strict_with_initial_layout():
 
 
 def test_strict_off_with_seed():
-    # strict=False keeps the faster kernels; the result must still be good.
+    # strict has no effect since 4.3: every run adds up forces in a fixed
+    # order. 30,000 points take the FFT path.
     _check_digits(_digits_metrics(TSNE(perplexity=30, random_seed=0,
                                        strict=False).fit_transform(_digits()[0])))
+    X = make_blobs(n_samples=30000, n_features=20, centers=10, random_state=0)[0].astype(np.float32)
+    a = TSNE(random_seed=1, strict=False).fit_transform(X)
+    assert np.array_equal(a, TSNE(random_seed=1, strict=False).fit_transform(X))
+    assert np.array_equal(a, TSNE(random_seed=1, strict=True).fit_transform(X))
 
 
 def _reference_p(X, num_neighbors, perplexity):
@@ -214,14 +224,15 @@ def _reference_p(X, num_neighbors, perplexity):
     return (P + P.T) / (2 * n)
 
 
-def test_kl_divergence():
+@pytest.mark.parametrize("n_components", [1, 2, 3])
+def test_kl_divergence(n_components):
     # #75: kl_divergence_ is KL(P || Q) of the returned embedding. Q's
     # normalization comes from the FFT approximation, so allow 2%.
     X, _ = make_blobs(n_samples=1500, n_features=20, centers=6,
                       cluster_std=3.0, random_state=1)
     X = X.astype(np.float32)
-    model = TSNE(num_neighbors=32, perplexity=10, random_seed=0,
-                 perplexity_epsilon=1e-5)
+    model = TSNE(n_components=n_components, num_neighbors=32, perplexity=10,
+                 random_seed=0, perplexity_epsilon=1e-5)
     Y = model.fit_transform(X).astype(np.float64)
     P = _reference_p(X, 32, 10)
     W = 1.0 / (1.0 + ((Y[:, None, :] - Y[None, :, :]) ** 2).sum(-1))
@@ -269,14 +280,16 @@ def test_perplexity_warning():
         TSNE(perplexity=10, num_neighbors=32, n_iter=10).fit_transform(X)
 
 
-def test_snapshots():
+@pytest.mark.parametrize("n_components", [2, 3])
+def test_snapshots(n_components):
     X, _ = _digits()
-    snapshots = TSNE(perplexity=30, random_seed=3, return_style="snapshots",
-                     num_snapshots=5).fit_transform(X)
-    assert snapshots.shape == (5, X.shape[0], 2)
+    snapshots = TSNE(n_components=n_components, perplexity=30, random_seed=3,
+                     return_style="snapshots", num_snapshots=5).fit_transform(X)
+    assert snapshots.shape == (5, X.shape[0], n_components)
     assert np.isfinite(snapshots).all()
     # The last snapshot is the embedding a normal run returns.
-    final = TSNE(perplexity=30, random_seed=3).fit_transform(X)
+    final = TSNE(n_components=n_components, perplexity=30,
+                 random_seed=3).fit_transform(X)
     assert np.array_equal(snapshots[-1], final)
     with pytest.raises(ValueError):
         TSNE(return_style="snapshots", num_snapshots=1)
@@ -289,7 +302,94 @@ def test_errors_raise():
         TSNE(device=99).fit_transform(X)
     with pytest.raises(ValueError):
         TSNE(random_seed=-1)
+    with pytest.raises(ValueError):
+        TSNE(n_components=4)
+    with pytest.raises(ValueError, match="starting layout"):
+        TSNE(n_components=3).fit_transform(X, np.zeros((X.shape[0], 2), np.float32))
     assert np.isfinite(TSNE(perplexity=30).fit_transform(X)).all()
+
+
+@pytest.mark.parametrize("n_components", [1, 3])
+def test_n_components(n_components):
+    # 1D (#118) and 3D (#71) embeddings, as good as scikit-learn's Barnes-Hut
+    # t-SNE in the same dimensions.
+    X, _ = _digits()
+    Y = TSNE(n_components=n_components, perplexity=30,
+             random_seed=0).fit_transform(X)
+    assert Y.shape == (X.shape[0], n_components)
+    assert np.isfinite(Y).all()
+    ours = trustworthiness(X, Y, n_neighbors=10)
+    reference = trustworthiness(
+        X, SklearnTSNE(n_components=n_components, perplexity=30, init="random",
+                       random_state=0).fit_transform(X), n_neighbors=10)
+    assert ours >= reference - SKLEARN_TRUSTWORTHINESS_GAP, (ours, reference)
+
+
+@pytest.mark.parametrize("n_components", [1, 2, 3])
+def test_repulsion_matches_exact(n_components):
+    # The FFT approximation of the repulsive forces and of Z, and the float
+    # sums small inputs use, against sums over every pair of points in double,
+    # on clusters spanning about 60 units.
+    rng = np.random.RandomState(0)
+    centers = rng.uniform(-30, 30, size=(10, n_components))
+    Y = centers[rng.randint(0, 10, 4000)] + rng.normal(size=(4000, n_components))
+    exact_forces, exact_z, _ = _repulsion(Y, method="exact")
+    norm = np.linalg.norm(exact_forces)
+    forces, z, _ = _repulsion(Y)
+    assert np.linalg.norm(forces - exact_forces) / norm < REPULSION_ERROR_MAX[n_components]
+    assert z == pytest.approx(exact_z, rel=2e-2 if n_components == 3 else 1e-3)
+    forces, z, _ = _repulsion(Y, method="direct")
+    assert np.linalg.norm(forces - exact_forces) / norm < 1e-5
+    assert z == pytest.approx(exact_z, rel=1e-5)
+
+
+def test_precomputed_distances():
+    # metric='precomputed' (#109). Euclidean distances, squared as in
+    # scikit-learn, give the same neighbors and P as metric='euclidean'.
+    from sklearn.metrics import pairwise_distances
+    from sklearn.neighbors import kneighbors_graph
+    X, _ = _digits()
+    model = TSNE(metric="precomputed", random_seed=0)
+    Y = model.fit_transform(pairwise_distances(X))
+    _check_digits(_digits_metrics(Y))
+    reference = TSNE(random_seed=0)
+    reference.fit_transform(X)
+    assert model.kl_divergence_ == pytest.approx(reference.kl_divergence_, rel=0.02)
+
+    # A sparse graph of each point's nearest neighbors
+    graph = kneighbors_graph(X, 40, mode="distance")
+    _check_digits(_digits_metrics(TSNE(metric="precomputed", random_seed=0).fit_transform(graph)))
+    # With fewer neighbors stored than num_neighbors - 1, every point uses
+    # that many.
+    with pytest.warns(UserWarning, match="num_neighbors=16"):
+        Y = TSNE(metric="precomputed", perplexity=5, random_seed=0).fit_transform(
+            kneighbors_graph(X, 15, mode="distance"))
+    assert np.isfinite(Y).all()
+
+
+def test_precomputed_errors():
+    from sklearn.metrics import pairwise_distances
+    from sklearn.neighbors import kneighbors_graph
+    X, _ = _digits()
+    with pytest.raises(ValueError, match="square"):
+        TSNE(metric="precomputed").fit_transform(X)
+    D = pairwise_distances(X[:500])
+    D[3, 4] = -1
+    with pytest.raises(ValueError, match="non-negative"):
+        TSNE(metric="precomputed").fit_transform(D)
+    graph = kneighbors_graph(X[:500], 40, mode="distance").tolil()
+    graph[7, :] = 0
+    with pytest.raises(ValueError, match="point 7 has none"):
+        TSNE(metric="precomputed").fit_transform(graph.tocsr())
+
+
+def test_learning_rate_auto():
+    assert TSNE()._learning_rate(1000) == 200
+    assert TSNE()._learning_rate(120000) == 10000
+    assert TSNE(early_exaggeration=4)._learning_rate(120000) == 30000
+    assert TSNE(learning_rate=50)._learning_rate(120000) == 50
+    with pytest.raises(ValueError):
+        TSNE(learning_rate="fast")
 
 
 @pytest.mark.parametrize("n_samples,n_features,num_neighbors", [

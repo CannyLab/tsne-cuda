@@ -1,599 +1,828 @@
+// The repulsive forces of t-SNE by FFT-accelerated interpolation on a grid
+// (Linderman et al., Nature Methods 2019), for embeddings in 1, 2 or 3
+// dimensions.
+//
+// Each point's force is F_i = sum_j G(y_i - y_j), with the odd kernel
+// G(r) = r / (1 + |r|^2)^2, and Z = sum over i != j of K(y_i - y_j), with
+// K(r) = 1 / (1 + |r|^2). Both are convolutions of the points' density with
+// a smooth kernel, as in particle-mesh methods: the points are spread to the
+// nodes of a grid (3 per box per dimension, Lagrange interpolation), the grid
+// is convolved with K and the D components of G by FFT, and the D + 1 results
+// are interpolated back to the points. FIt-SNE instead computes the force as
+// y_i phi_1 - phi_y, the difference of two convolutions with (1 + r^2)^-2,
+// which needs D + 2 of them and loses accuracy to cancellation far from the
+// origin.
+//
+// There are no atomics, so the result is the same on every run. The kernels
+// are templates on D; loops over D, over the 3^D nodes of a box and over the
+// 2^D mirrored copies of the kernels unroll at compile time.
+//
+// Layouts: points and forces are D x N (all first coordinates, then all
+// second coordinates, ...). Boxes are numbered with the first dimension
+// fastest; the grid of nodes and the FFT arrays have the first dimension
+// slowest.
+
 #include "include/kernels/nbodyfft.h"
+#include "include/util/reduce_utils.h"
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstdlib>
+#include <initializer_list>
 #include <thrust/binary_search.h>
+#include <thrust/extrema.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/scan.h>
 #include <thrust/sequence.h>
 #include <thrust/sort.h>
+#include <vector>
 
-__global__ void copy_to_fft_input(volatile float *__restrict__ fft_input,
-                                  const float *w_coefficients_device,
-                                  const int n_fft_coeffs,
-                                  const int n_fft_coeffs_half,
-                                  const int n_terms)
+namespace
 {
-    register int i, j;
-    register int TID = threadIdx.x + blockIdx.x * blockDim.x;
-    if (TID >= n_terms * n_fft_coeffs_half * n_fft_coeffs_half)
-        return;
 
-    register int current_term = TID / (n_fft_coeffs_half * n_fft_coeffs_half);
-    register int current_loc = TID % (n_fft_coeffs_half * n_fft_coeffs_half);
+constexpr int kP = 3; // Interpolation nodes per box per dimension
 
-    i = current_loc / n_fft_coeffs_half;
-    j = current_loc % n_fft_coeffs_half;
-
-    fft_input[current_term * (n_fft_coeffs * n_fft_coeffs) + i * n_fft_coeffs + j] = w_coefficients_device[current_term + current_loc * n_terms];
+__host__ __device__ constexpr int IntPow(int base, int exp)
+{
+    return exp == 0 ? 1 : base * IntPow(base, exp - 1);
 }
 
-__global__ void copy_from_fft_output(volatile float *__restrict__ y_tilde_values,
-                                     const float *fft_output,
-                                     const int n_fft_coeffs,
-                                     const int n_fft_coeffs_half,
-                                     const int n_terms)
+long long LongPow(long long base, int exp)
 {
-    register int i, j;
-    register int TID = threadIdx.x + blockIdx.x * blockDim.x;
-    if (TID >= n_terms * n_fft_coeffs_half * n_fft_coeffs_half)
-        return;
-
-    register int current_term = TID / (n_fft_coeffs_half * n_fft_coeffs_half);
-    register int current_loc = TID % (n_fft_coeffs_half * n_fft_coeffs_half);
-
-    i = current_loc / n_fft_coeffs_half + n_fft_coeffs_half;
-    j = current_loc % n_fft_coeffs_half + n_fft_coeffs_half;
-
-    y_tilde_values[current_term + n_terms * current_loc] = fft_output[current_term * (n_fft_coeffs * n_fft_coeffs) + i * n_fft_coeffs + j] / (float)(n_fft_coeffs * n_fft_coeffs);
+    long long result = 1;
+    for (int k = 0; k < exp; k++)
+        result *= base;
+    return result;
 }
 
-__global__ void compute_point_box_idx(volatile int *__restrict__ point_box_idx,
-                                      volatile float *__restrict__ x_in_box,
-                                      volatile float *__restrict__ y_in_box,
-                                      const float *const xs,
-                                      const float *const ys,
-                                      const float *const box_lower_bounds,
-                                      const float coord_min,
-                                      const float box_width,
-                                      const int n_boxes,
-                                      const int n_total_boxes,
-                                      const int N)
+long long NumBlocks(long long threads, int block_size)
 {
-    register int TID = threadIdx.x + blockIdx.x * blockDim.x;
-    if (TID >= N)
-        return;
-
-    register int x_idx = (int)((xs[TID] - coord_min) / box_width);
-    register int y_idx = (int)((ys[TID] - coord_min) / box_width);
-
-    x_idx = max(0, x_idx);
-    x_idx = min(n_boxes - 1, x_idx);
-
-    y_idx = max(0, y_idx);
-    y_idx = min(n_boxes - 1, y_idx);
-
-    register int box_idx = y_idx * n_boxes + x_idx;
-    point_box_idx[TID] = box_idx;
-
-    x_in_box[TID] = (xs[TID] - box_lower_bounds[box_idx]) / box_width;
-    y_in_box[TID] = (ys[TID] - box_lower_bounds[n_total_boxes + box_idx]) / box_width;
+    return (threads + block_size - 1) / block_size;
 }
 
+// Index in the grid of nodes of a box's node. The node's index within its
+// box has the first dimension slowest.
+template <int D>
+__device__ __forceinline__ int GridIndex(int box, const int node, const int n_boxes)
+{
+    const int n1d = n_boxes * kP;
+    int idx = 0;
+#pragma unroll
+    for (int d = 0; d < D; d++)
+    {
+        const int c = box % n_boxes; // the box's coordinate in dimension d
+        box /= n_boxes;
+        const int a = node / IntPow(kP, D - 1 - d) % kP;
+        idx = idx * n1d + c * kP + a;
+    }
+    return idx;
+}
+
+// The interpolation weight of point i for a node of its box: the product of
+// its Lagrange weights in each dimension.
+template <int D>
+__device__ __forceinline__ float NodeWeight(const float *__restrict__ interpolated, const int i,
+                                            const int node, const int N)
+{
+    float weight = 1.0f;
+#pragma unroll
+    for (int d = 0; d < D; d++)
+        weight *= interpolated[(d * kP + node / IntPow(kP, D - 1 - d) % kP) * N + i];
+    return weight;
+}
+
+template <int D>
+__global__ void compute_point_box_idx(int *__restrict__ point_box_idx, float *__restrict__ in_box,
+                                      const float *__restrict__ points, const float coord_min,
+                                      const float box_width, const int n_boxes, const int N)
+{
+    const int i = threadIdx.x + blockIdx.x * blockDim.x;
+    if (i >= N)
+        return;
+
+    int box_idx = 0;
+    int stride = 1;
+#pragma unroll
+    for (int d = 0; d < D; d++)
+    {
+        const float y = points[d * N + i];
+        int idx = (int)((y - coord_min) / box_width);
+        idx = max(0, idx);
+        idx = min(n_boxes - 1, idx);
+        box_idx += idx * stride;
+        stride *= n_boxes;
+        const float box_lower_bound = idx * box_width + coord_min;
+        in_box[d * N + i] = (y - box_lower_bound) / box_width;
+    }
+    point_box_idx[i] = box_idx;
+}
+
+// The Lagrange weights of each point for the nodes of its box, in one
+// dimension.
 __global__ void interpolate_device(
-    volatile float *__restrict__ interpolated_values,
-    const float *const y_in_box,
-    const float *const y_tilde_spacings,
-    const float *const denominator,
+    float *__restrict__ interpolated_values,
+    const float *__restrict__ y_in_box,
+    const float *__restrict__ y_tilde_spacings,
+    const float *__restrict__ denominator,
     const int n_interpolation_points,
     const int N)
 {
-    register int TID, i, j, k;
-    register float value, ybox_i;
-
-    TID = threadIdx.x + blockIdx.x * blockDim.x;
+    const int TID = threadIdx.x + blockIdx.x * blockDim.x;
     if (TID >= N * n_interpolation_points)
         return;
 
-    i = TID % N;
-    j = TID / N;
+    const int i = TID % N;
+    const int j = TID / N;
 
-    value = 1;
-    ybox_i = y_in_box[i];
-
-    for (k = 0; k < n_interpolation_points; k++)
+    float value = 1;
+    const float ybox_i = y_in_box[i];
+    for (int k = 0; k < n_interpolation_points; k++)
     {
         if (j != k)
         {
             value *= ybox_i - y_tilde_spacings[k];
         }
     }
-
     interpolated_values[j * N + i] = value / denominator[j];
 }
 
-// The default kernels for the w coefficients and the potentials accumulate
-// with atomicAdd. The order of the additions changes from run to run, so the
-// embedding does too, even with the same input and starting layout.
-__global__ void compute_interpolated_indices(
-    float *__restrict__ w_coefficients_device,
-    const int *const point_box_indices,
-    const float *const chargesQij,
-    const float *const x_interpolated_values,
-    const float *const y_interpolated_values,
-    const int N,
-    const int n_interpolation_points,
-    const int n_boxes,
-    const int n_terms)
-{
-    register int TID, current_term, i, interp_i, interp_j, box_idx, box_i, box_j, idx;
-    TID = threadIdx.x + blockIdx.x * blockDim.x;
-    if (TID >= n_terms * n_interpolation_points * n_interpolation_points * N)
-        return;
-
-    current_term = TID % n_terms;
-    i = (TID / n_terms) % N;
-    interp_j = ((TID / n_terms) / N) % n_interpolation_points;
-    interp_i = ((TID / n_terms) / N) / n_interpolation_points;
-
-    box_idx = point_box_indices[i];
-    box_i = box_idx % n_boxes;
-    box_j = box_idx / n_boxes;
-
-    idx = (box_i * n_interpolation_points + interp_i) * (n_boxes * n_interpolation_points) +
-          (box_j * n_interpolation_points) + interp_j;
-    atomicAdd(
-        w_coefficients_device + idx * n_terms + current_term,
-        x_interpolated_values[i + interp_i * N] * y_interpolated_values[i + interp_j * N] * chargesQij[i * n_terms + current_term]);
-}
-
-__global__ void compute_potential_indices(
-    float *__restrict__ potentialsQij,
-    const int *const point_box_indices,
-    const float *const y_tilde_values,
-    const float *const x_interpolated_values,
-    const float *const y_interpolated_values,
-    const int N,
-    const int n_interpolation_points,
-    const int n_boxes,
-    const int n_terms)
-{
-    register int TID, current_term, i, interp_i, interp_j, box_idx, box_i, box_j, idx;
-    TID = threadIdx.x + blockIdx.x * blockDim.x;
-    if (TID >= n_terms * n_interpolation_points * n_interpolation_points * N)
-        return;
-
-    current_term = TID % n_terms;
-    i = (TID / n_terms) % N;
-    interp_j = ((TID / n_terms) / N) % n_interpolation_points;
-    interp_i = ((TID / n_terms) / N) / n_interpolation_points;
-
-    box_idx = point_box_indices[i];
-    box_i = box_idx % n_boxes;
-    box_j = box_idx / n_boxes;
-
-    idx = (box_i * n_interpolation_points + interp_i) * (n_boxes * n_interpolation_points) +
-          (box_j * n_interpolation_points) + interp_j;
-    atomicAdd(
-        potentialsQij + i * n_terms + current_term,
-        x_interpolated_values[i + interp_i * N] * y_interpolated_values[i + interp_j * N] * y_tilde_values[idx * n_terms + current_term]);
-}
-
-// The strict kernels give the same result on every run (#129). For the w
-// coefficients, NbodyFFT2D sorts the points by box with a stable sort, and one
-// block per box adds up its points in that order and combines the per-thread
-// sums in a fixed tree.
+// Spreading the points to the nodes (the density, or w coefficients).
+// Compute sorts the points by box with a stable sort, so each box's points are
+// contiguous and in index order, and splits them into chunks of at most
+// kChunkPoints points of one box. One block adds up each chunk's weights in a
+// fixed order, and then one thread per box and node adds up the box's chunks
+// in order. There are no atomics, so the result is the same on every run
+// (#129), and a box crowded with points is split over many blocks.
 constexpr int kBoxBlockSize = 64;
+constexpr int kChunkPoints = 16 * kBoxBlockSize;
 
-template <int P, int T> // P interpolation points per dimension, T terms
-__global__ void compute_w_coefficients(
-    float *__restrict__ w_coefficients_device,
+// Also writes a 0 after the last box, so that an exclusive scan of
+// n_total_boxes + 1 counts ends with the number of chunks.
+__global__ void count_box_chunks(int *__restrict__ box_chunks, const int *__restrict__ box_start,
+                                 const int n_total_boxes)
+{
+    const int b = threadIdx.x + blockIdx.x * blockDim.x;
+    if (b < n_total_boxes)
+        box_chunks[b] = (box_start[b + 1] - box_start[b] + kChunkPoints - 1) / kChunkPoints;
+    else if (b == n_total_boxes)
+        box_chunks[b] = 0;
+}
+
+__global__ void write_chunks(int *__restrict__ chunk_box, int *__restrict__ chunk_begin,
+                             const int *__restrict__ box_start, const int *__restrict__ chunk_start,
+                             const int n_total_boxes)
+{
+    const int b = threadIdx.x + blockIdx.x * blockDim.x;
+    if (b >= n_total_boxes)
+        return;
+    int chunk = chunk_start[b];
+    for (int begin = box_start[b]; begin < box_start[b + 1]; begin += kChunkPoints, chunk++)
+    {
+        chunk_box[chunk] = b;
+        chunk_begin[chunk] = begin;
+    }
+}
+
+template <int D>
+__global__ void compute_chunk_sums(
+    float *__restrict__ chunk_sums,
+    const int *__restrict__ chunk_box,
+    const int *__restrict__ chunk_begin,
+    const int *__restrict__ num_chunks,
     const int *__restrict__ points_by_box,
     const int *__restrict__ box_start,
-    const float *__restrict__ chargesQij,
-    const float *__restrict__ x_interpolated_values,
-    const float *__restrict__ y_interpolated_values,
-    const int N,
-    const int n_boxes)
+    const float *__restrict__ interpolated,
+    const int N)
 {
-    constexpr int V = P * P * T; // values per box
-    static_assert(V <= kBoxBlockSize, "one thread writes each value of the box");
-    __shared__ float partial[V][kBoxBlockSize];
+    constexpr int kNodes = IntPow(kP, D);
+    static_assert(kNodes <= kBoxBlockSize, "one thread writes each node of a chunk");
+    __shared__ float partial[kNodes][kBoxBlockSize];
 
-    const int box = blockIdx.x;
-    const int end = box_start[box + 1];
+    // The launch is for the most chunks there can be.
+    const int chunk = blockIdx.x;
+    if (chunk >= *num_chunks)
+        return;
+    const int box = chunk_box[chunk];
+    const int begin = chunk_begin[chunk];
+    const int end = min(begin + kChunkPoints, box_start[box + 1]);
 
-    float acc[V];
-    for (int v = 0; v < V; v++)
-        acc[v] = 0.0f;
-    for (int s = box_start[box] + threadIdx.x; s < end; s += kBoxBlockSize)
+    float acc[kNodes];
+#pragma unroll
+    for (int n = 0; n < kNodes; n++)
+        acc[n] = 0.0f;
+    for (int s = begin + threadIdx.x; s < end; s += kBoxBlockSize)
     {
         const int i = points_by_box[s];
-        float charges[T];
-        for (int t = 0; t < T; t++)
-            charges[t] = chargesQij[i * T + t];
-        for (int a = 0; a < P; a++)
-        {
-            const float x_value = x_interpolated_values[i + a * N];
-            for (int b = 0; b < P; b++)
-            {
-                const float xy_value = x_value * y_interpolated_values[i + b * N];
-                for (int t = 0; t < T; t++)
-                    acc[(a * P + b) * T + t] += xy_value * charges[t];
-            }
-        }
+#pragma unroll
+        for (int n = 0; n < kNodes; n++)
+            acc[n] += NodeWeight<D>(interpolated, i, n, N);
     }
 
-    for (int v = 0; v < V; v++)
-        partial[v][threadIdx.x] = acc[v];
+#pragma unroll
+    for (int n = 0; n < kNodes; n++)
+        partial[n][threadIdx.x] = acc[n];
     __syncthreads();
     for (int stride = kBoxBlockSize / 2; stride > 0; stride /= 2)
     {
         if (threadIdx.x < stride)
-            for (int v = 0; v < V; v++)
-                partial[v][threadIdx.x] += partial[v][threadIdx.x + stride];
+        {
+#pragma unroll
+            for (int n = 0; n < kNodes; n++)
+                partial[n][threadIdx.x] += partial[n][threadIdx.x + stride];
+        }
         __syncthreads();
     }
+    if (threadIdx.x < kNodes)
+        chunk_sums[static_cast<long long>(chunk) * kNodes + threadIdx.x] = partial[threadIdx.x][0];
+}
 
-    if (threadIdx.x < V)
+template <int D>
+__global__ void compute_w_coefficients(
+    float *__restrict__ w_coefficients,
+    const float *__restrict__ chunk_sums,
+    const int *__restrict__ chunk_start,
+    const int n_boxes,
+    const long long num_values)
+{
+    constexpr int kNodes = IntPow(kP, D);
+    const long long TID = threadIdx.x + static_cast<long long>(blockIdx.x) * blockDim.x;
+    if (TID >= num_values)
+        return;
+    const int box = static_cast<int>(TID / kNodes);
+    const int node = static_cast<int>(TID % kNodes);
+    float sum = 0.0f;
+    for (int c = chunk_start[box]; c < chunk_start[box + 1]; c++)
+        sum += chunk_sums[static_cast<long long>(c) * kNodes + node];
+    w_coefficients[GridIndex<D>(box, node, n_boxes)] = sum;
+}
+
+// The kernels K and G_1, ..., G_D between the first node and every node of the
+// grid, each written into an array of twice the grid's size in each dimension
+// whose circular convolution is the grid's ordinary convolution: entry
+// n1d + c holds the kernel at offset c * h, for c from -(n1d - 1) to n1d - 1
+// in each dimension. G_d is odd in dimension d, so its mirrored copies differ
+// in sign.
+template <int D>
+__global__ void compute_kernels_tilde(
+    float *__restrict__ kernels,
+    const float h,
+    const int n1d,
+    const int n_fft,
+    const long long nodes,
+    const long long fft_size)
+{
+    const long long TID = threadIdx.x + static_cast<long long>(blockIdx.x) * blockDim.x;
+    if (TID >= nodes)
+        return;
+
+    int c[D];
+    long long rem = TID;
+#pragma unroll
+    for (int d = D - 1; d >= 0; d--)
     {
-        const int v = threadIdx.x;
-        const int a = v / (P * T);
-        const int b = (v / T) % P;
-        const int t = v % T;
-        const int box_i = box % n_boxes;
-        const int box_j = box / n_boxes;
-        const int idx = (box_i * P + a) * (n_boxes * P) + (box_j * P) + b;
-        w_coefficients_device[idx * T + t] = partial[v][0];
+        c[d] = static_cast<int>(rem % n1d);
+        rem /= n1d;
+    }
+    double r2 = 0.0;
+#pragma unroll
+    for (int d = 0; d < D; d++)
+    {
+        const double offset = static_cast<double>(c[d]) * h;
+        r2 += offset * offset;
+    }
+    const double k = 1.0 / (1.0 + r2);
+    const double k2 = k * k;
+
+#pragma unroll
+    for (int m = 0; m < (1 << D); m++)
+    {
+        long long idx = 0;
+#pragma unroll
+        for (int d = 0; d < D; d++)
+            idx = idx * n_fft + (((m >> d) & 1) ? n1d - c[d] : n1d + c[d]);
+        kernels[idx] = static_cast<float>(k);
+#pragma unroll
+        for (int d = 0; d < D; d++)
+        {
+            const double offset = (((m >> d) & 1) ? -1.0 : 1.0) * static_cast<double>(c[d]) * h;
+            kernels[(1 + d) * fft_size + idx] = static_cast<float>(offset * k2);
+        }
     }
 }
 
-// Strict: each point's potentials are sums over the interpolation nodes of its
-// box, and one thread computes each sum.
-template <int P, int T>
-__global__ void compute_potentials(
-    float *__restrict__ potentialsQij,
-    const int *__restrict__ point_box_indices,
-    const float *__restrict__ y_tilde_values,
-    const float *__restrict__ x_interpolated_values,
-    const float *__restrict__ y_interpolated_values,
+// The w coefficients into the first corner of the FFT array, whose other
+// entries stay zero.
+template <int D>
+__global__ void copy_to_fft_input(
+    float *__restrict__ fft_input,
+    const float *__restrict__ w_coefficients,
+    const int n1d,
+    const int n_fft,
+    const long long nodes)
+{
+    const long long TID = threadIdx.x + static_cast<long long>(blockIdx.x) * blockDim.x;
+    if (TID >= nodes)
+        return;
+    long long rem = TID, out = 0, stride = 1;
+#pragma unroll
+    for (int d = D - 1; d >= 0; d--)
+    {
+        out += (rem % n1d) * stride;
+        rem /= n1d;
+        stride *= n_fft;
+    }
+    fft_input[out] = w_coefficients[TID];
+}
+
+// The density's transform times each kernel's
+__global__ void multiply_transforms(
+    thrust::complex<float> *__restrict__ products,
+    const thrust::complex<float> *__restrict__ density,
+    const thrust::complex<float> *__restrict__ kernels,
+    const long long complex_values,
+    const long long total)
+{
+    const long long TID = threadIdx.x + static_cast<long long>(blockIdx.x) * blockDim.x;
+    if (TID < total)
+        products[TID] = density[TID % complex_values] * kernels[TID];
+}
+
+// The convolutions' values at the nodes, which start n1d entries into each
+// dimension of the FFT outputs, divided by cuFFT's scale: for each node, Z's
+// sum and then the D components of the force.
+template <int D>
+__global__ void copy_from_fft_output(
+    float *__restrict__ y_tilde,
+    const float *__restrict__ fft_output,
+    const int n1d,
+    const int n_fft,
+    const long long nodes,
+    const long long fft_size,
+    const float scale)
+{
+    constexpr int E = D + 1;
+    const long long TID = threadIdx.x + static_cast<long long>(blockIdx.x) * blockDim.x;
+    if (TID >= E * nodes)
+        return;
+
+    const int e = static_cast<int>(TID / nodes);
+    const long long loc = TID % nodes;
+    long long rem = loc, out = 0, stride = 1;
+#pragma unroll
+    for (int d = D - 1; d >= 0; d--)
+    {
+        out += (rem % n1d + n1d) * stride;
+        rem /= n1d;
+        stride *= n_fft;
+    }
+    y_tilde[e + E * loc] = fft_output[e * fft_size + out] / scale;
+}
+
+// Each point's sum of q_ij over j != i (taking off q_ii = 1) and its force,
+// interpolated from the nodes of its box. One thread per point and value, in
+// a fixed order.
+template <int D>
+__global__ void interpolate_outputs(
+    float *__restrict__ normalization,
+    float *__restrict__ forces,
+    const int *__restrict__ point_box_idx,
+    const float *__restrict__ y_tilde,
+    const float *__restrict__ interpolated,
     const int N,
     const int n_boxes)
 {
+    constexpr int E = D + 1;
+    constexpr int kNodes = IntPow(kP, D);
     const int TID = threadIdx.x + blockIdx.x * blockDim.x;
-    if (TID >= N * T)
+    if (TID >= N * E)
         return;
 
-    const int t = TID % T;
-    const int i = TID / T;
-    const int box_idx = point_box_indices[i];
-    const int box_i = box_idx % n_boxes;
-    const int box_j = box_idx / n_boxes;
-
+    const int i = TID / E;
+    const int e = TID % E;
+    const int box = point_box_idx[i];
     float sum = 0.0f;
-    for (int a = 0; a < P; a++)
+#pragma unroll
+    for (int node = 0; node < kNodes; node++)
+        sum += NodeWeight<D>(interpolated, i, node, N) * y_tilde[GridIndex<D>(box, node, n_boxes) * E + e];
+    if (e == 0)
+        normalization[i] = sum - 1.0f;
+    else
+        forces[(e - 1) * N + i] = sum;
+}
+
+// Grid sizes: numbers of boxes per dimension with no prime factor above 7
+// (so the FFT sizes, 6 times as many, have none either), about 15% apart so
+// that the grid changes size rarely as the embedding grows.
+const std::vector<int> &Ladder()
+{
+    static const std::vector<int> ladder = []
     {
-        const float x_value = x_interpolated_values[i + a * N];
-        for (int b = 0; b < P; b++)
+        std::vector<int> sizes;
+        for (int n = 1; n <= (1 << 21); n++)
         {
-            const int idx = (box_i * P + a) * (n_boxes * P) + (box_j * P) + b;
-            sum += x_value * y_interpolated_values[i + b * N] * y_tilde_values[idx * T + t];
+            int m = n;
+            for (int p : {2, 3, 5, 7})
+                while (m % p == 0)
+                    m /= p;
+            if (m == 1 && (n <= 8 || n >= 1.15 * sizes.back()))
+                sizes.push_back(n);
         }
-    }
-    potentialsQij[i * T + t] = sum;
+        return sizes;
+    }();
+    return ladder;
 }
 
-__host__ __device__ float squared_cauchy_2d(float x1, float x2, float y1, float y2)
+// The smallest ladder size >= n, and the largest <= n
+int LadderCeil(int n)
 {
-    return pow(1.0 + pow(x1 - y1, 2) + pow(x2 - y2, 2), -2);
+    const std::vector<int> &ladder = Ladder();
+    auto it = std::lower_bound(ladder.begin(), ladder.end(), n);
+    return it == ladder.end() ? ladder.back() : *it;
 }
 
-__global__ void compute_kernel_tilde(
-    volatile float *__restrict__ kernel_tilde,
-    const float x_min,
-    const float y_min,
-    const float h,
-    const int n_interpolation_points_1d,
-    const int n_fft_coeffs)
+int LadderFloor(int n)
 {
-    register int TID, i, j;
-    register float tmp;
-    TID = threadIdx.x + blockIdx.x * blockDim.x;
-    if (TID >= n_interpolation_points_1d * n_interpolation_points_1d)
-        return;
-
-    i = TID / n_interpolation_points_1d;
-    j = TID % n_interpolation_points_1d;
-
-    // TODO: Possibly issuing a memory pre-fetch here could help the code.
-    tmp = squared_cauchy_2d(y_min + h / 2, x_min + h / 2, y_min + h / 2 + i * h, x_min + h / 2 + j * h);
-    kernel_tilde[(n_interpolation_points_1d + i) * n_fft_coeffs + (n_interpolation_points_1d + j)] = tmp;
-    kernel_tilde[(n_interpolation_points_1d - i) * n_fft_coeffs + (n_interpolation_points_1d + j)] = tmp;
-    kernel_tilde[(n_interpolation_points_1d + i) * n_fft_coeffs + (n_interpolation_points_1d - j)] = tmp;
-    kernel_tilde[(n_interpolation_points_1d - i) * n_fft_coeffs + (n_interpolation_points_1d - j)] = tmp;
+    const std::vector<int> &ladder = Ladder();
+    auto it = std::upper_bound(ladder.begin(), ladder.end(), n);
+    return it == ladder.begin() ? 1 : *(it - 1);
 }
 
-__global__ void compute_upper_and_lower_bounds(
-    volatile float *__restrict__ box_upper_bounds,
-    volatile float *__restrict__ box_lower_bounds,
-    const float box_width,
-    const float x_min,
-    const float y_min,
-    const int n_boxes,
-    const int n_total_boxes)
+// t-SNE's defaults per dimension (index D), chosen for speed on an RTX 4090
+// with t-SNE runs on 100,000 and 1,000,000 points: the widest boxes whose
+// final KL divergence stays within about 0.3% of much finer grids in 1D and
+// 2D (0.5 and 0.75), and in 3D, where the grid's size is cubed, 2 with at
+// most 64 boxes per dimension (KL within about 1%). Force errors against
+// exact sums on a 100,000-point embedding: 1D 0.1%, 2D 0.2%, 3D 3 to 5%.
+constexpr float kDefaultBoxWidth[4] = {0.0f, 0.5f, 0.75f, 2.0f};
+constexpr int kDefaultMaxBoxes[4] = {0, 0, 0, 64};
+constexpr int kMaxCachedPlans[4] = {0, 8, 8, 3};
+
+template <typename T>
+void Grow(thrust::device_vector<T> &v, long long size)
 {
-    register int TID, i, j;
-    TID = threadIdx.x + blockIdx.x * blockDim.x;
-    if (TID >= n_boxes * n_boxes)
-        return;
-
-    i = TID / n_boxes;
-    j = TID % n_boxes;
-
-    box_lower_bounds[i * n_boxes + j] = j * box_width + x_min;
-    box_upper_bounds[i * n_boxes + j] = (j + 1) * box_width + x_min;
-
-    box_lower_bounds[n_total_boxes + i * n_boxes + j] = i * box_width + y_min;
-    box_upper_bounds[n_total_boxes + i * n_boxes + j] = (i + 1) * box_width + y_min;
-}
-
-__global__ void copy_to_w_coefficients(
-    volatile float *__restrict__ w_coefficients_device,
-    const int *const output_indices,
-    const float *const output_values,
-    const int num_elements)
-{
-    register int TID = threadIdx.x + blockIdx.x * blockDim.x;
-    if (TID >= num_elements)
-        return;
-
-    w_coefficients_device[output_indices[TID]] = output_values[TID];
-}
-
-void tsnecuda::PrecomputeFFT2D(
-    cufftHandle &plan_kernel_tilde,
-    float x_max,
-    float x_min,
-    float y_max,
-    float y_min,
-    int n_boxes,
-    int n_interpolation_points,
-    thrust::device_vector<float> &box_lower_bounds_device,
-    thrust::device_vector<float> &box_upper_bounds_device,
-    thrust::device_vector<float> &kernel_tilde_device,
-    thrust::device_vector<thrust::complex<float>> &fft_kernel_tilde_device)
-{
-    const int num_threads = 32;
-    int num_blocks = (n_boxes * n_boxes + num_threads - 1) / num_threads;
-    /*
-     * Set up the boxes
-     */
-    int n_total_boxes = n_boxes * n_boxes;
-    float box_width = (x_max - x_min) / (float)n_boxes;
-
-    // Left and right bounds of each box, first the lower bounds in the x direction, then in the y direction
-    compute_upper_and_lower_bounds<<<num_blocks, num_threads>>>(
-        thrust::raw_pointer_cast(box_upper_bounds_device.data()),
-        thrust::raw_pointer_cast(box_lower_bounds_device.data()),
-        box_width, x_min, y_min, n_boxes, n_total_boxes);
-    TSNE_MAYBE_SYNC();
-
-    // Coordinates of all the equispaced interpolation points
-    int n_interpolation_points_1d = n_interpolation_points * n_boxes;
-    int n_fft_coeffs = 2 * n_interpolation_points_1d;
-
-    float h = box_width / (float)n_interpolation_points;
-
-    /*
-     * Evaluate the kernel at the interpolation nodes and form the embedded generating kernel vector for a circulant
-     * matrix
-     */
-    // thrust::device_vector<float> kernel_tilde_device(n_fft_coeffs * n_fft_coeffs);
-    num_blocks = (n_interpolation_points_1d * n_interpolation_points_1d + num_threads - 1) / num_threads;
-    compute_kernel_tilde<<<num_blocks, num_threads>>>(
-        thrust::raw_pointer_cast(kernel_tilde_device.data()),
-        x_min, y_min, h, n_interpolation_points_1d, n_fft_coeffs);
-    TSNE_MAYBE_SYNC();
-
-    // Precompute the FFT of the kernel generating matrix
-
-    cufftExecR2C(plan_kernel_tilde,
-                 reinterpret_cast<cufftReal *>(thrust::raw_pointer_cast(kernel_tilde_device.data())),
-                 reinterpret_cast<cufftComplex *>(thrust::raw_pointer_cast(fft_kernel_tilde_device.data())));
-}
-
-void tsnecuda::NbodyFFT2D(
-    tsnecuda::GpuOptions &gpu_opt,
-    cufftHandle &plan_dft,
-    cufftHandle &plan_idft,
-    int N,
-    int n_terms,
-    int n_boxes,
-    int n_interpolation_points,
-    thrust::device_vector<thrust::complex<float>> &fft_kernel_tilde_device,
-    int n_total_boxes,
-    int total_interpolation_points,
-    float coord_min,
-    float box_width,
-    int n_fft_coeffs_half,
-    int n_fft_coeffs,
-    thrust::device_vector<float> &fft_input,
-    thrust::device_vector<thrust::complex<float>> &fft_w_coefficients,
-    thrust::device_vector<float> &fft_output,
-    thrust::device_vector<int> &point_box_idx_device,
-    thrust::device_vector<float> &x_in_box_device,
-    thrust::device_vector<float> &y_in_box_device,
-    thrust::device_vector<float> &points_device,
-    thrust::device_vector<float> &box_lower_bounds_device,
-    thrust::device_vector<float> &y_tilde_spacings_device,
-    thrust::device_vector<float> &denominator_device,
-    thrust::device_vector<float> &y_tilde_values,
-    thrust::device_vector<int> &box_keys_device,
-    thrust::device_vector<int> &points_by_box_device,
-    thrust::device_vector<int> &box_start_device,
-    thrust::device_vector<float> &w_coefficients_device,
-    thrust::device_vector<float> &chargesQij_device,
-    thrust::device_vector<float> &x_interpolated_values_device,
-    thrust::device_vector<float> &y_interpolated_values_device,
-    thrust::device_vector<float> &potentialsQij_device,
-    const bool strict)
-{
-    // The strict kernels are written for the values fit_tsne.cu uses.
-    if (strict && (n_interpolation_points != 3 || n_terms != 4))
+    if (static_cast<long long>(v.size()) < size)
     {
-        throw tsnecuda::Error("NbodyFFT2D's strict mode needs 3 interpolation points and 4 terms.");
+        v.clear();
+        v.shrink_to_fit();
+        v.resize(size);
     }
+}
+
+// The most chunks there can be: every point's box starts one, and a chunk
+// holds at most kChunkPoints points.
+long long MaxChunks(long long n_total_boxes, int num_points)
+{
+    return num_points / kChunkPoints + std::min(n_total_boxes, static_cast<long long>(num_points)) + 1;
+}
+
+} // namespace
+
+template <int D>
+tsnecuda::FftRepulsion<D>::FftRepulsion(int num_points, const FftGridOptions &grid)
+    : num_points_(num_points), grid_(grid), normalization_(num_points),
+      point_box_idx_(num_points), in_box_(D * num_points), interpolated_(D * kP * num_points),
+      box_keys_(num_points), points_by_box_(num_points)
+{
+    // The interpolation nodes in [0, 1] and the denominators of their
+    // Lagrange polynomials.
+    const float h = 1 / (float)kP;
+    float spacings[kP];
+    spacings[0] = h / 2;
+    for (int i = 1; i < kP; i++)
+        spacings[i] = spacings[i - 1] + h;
+    float denominator[kP];
+    for (int i = 0; i < kP; i++)
+    {
+        denominator[i] = 1;
+        for (int j = 0; j < kP; j++)
+            if (i != j)
+                denominator[i] *= spacings[i] - spacings[j];
+    }
+    y_tilde_spacings_.assign(spacings, spacings + kP);
+    denominator_.assign(denominator, denominator + kP);
+}
+
+template <int D>
+tsnecuda::FftRepulsion<D>::~FftRepulsion()
+{
+    for (auto &entry : plans_)
+    {
+        cufftDestroy(entry.second.kernel);
+        cufftDestroy(entry.second.dft);
+        cufftDestroy(entry.second.idft);
+    }
+}
+
+template <int D>
+size_t tsnecuda::FftRepulsion<D>::GridBytes(int n_boxes, int num_points)
+{
+    constexpr long long E = kOutputs;
+    const long long n1d = kP * static_cast<long long>(n_boxes), n_fft = 2 * n1d;
+    const long long nodes = LongPow(n1d, D);
+    const long long real = LongPow(n_fft, D);
+    const long long complex_values = LongPow(n_fft, D - 1) * (n_fft / 2 + 1);
+    const long long n_total_boxes = LongPow(n_boxes, D);
+    const long long max_chunks = MaxChunks(n_total_boxes, num_points);
+    // The density at the nodes and the convolutions there; the density's FFT
+    // input and the convolutions' outputs; the transforms of the density, the
+    // kernels and their products (2 floats each); cuFFT's work area, taken as
+    // one more set of products; and the chunks' sums.
+    long long floats = nodes * (1 + E) + real * (1 + E) + 2 * complex_values * (1 + 3 * E) +
+                       max_chunks * IntPow(kP, D);
+    long long bytes = floats * static_cast<long long>(sizeof(float));
+    // The boxes' starts, chunk counts and first chunks, and the chunks' boxes
+    // and starts
+    bytes += (3 * (n_total_boxes + 1) + 2 * max_chunks) * static_cast<long long>(sizeof(int));
+    return static_cast<size_t>(bytes);
+}
+
+template <int D>
+int tsnecuda::FftRepulsion<D>::MaxBoxesFor(size_t bytes, int num_points)
+{
+    // The grid grows with the number of boxes, so search for the largest
+    // that fits.
+    auto fits = [&](int n)
+    {
+        const long long n1d = kP * static_cast<long long>(n), n_fft = 2 * n1d;
+        // cuFFT plans and the grid's indices are ints.
+        return LongPow(n_fft, D) <= INT_MAX &&
+               LongPow(n1d, D) * kOutputs <= INT_MAX &&
+               GridBytes(n, num_points) <= bytes;
+    };
+    int low = 0, high = 1 << 24; // fits(low), and !fits(high)
+    if (fits(high))
+        return high;
+    while (high - low > 1)
+    {
+        const int mid = low + (high - low) / 2;
+        if (fits(mid))
+            low = mid;
+        else
+            high = mid;
+    }
+    return low;
+}
+
+template <int D>
+tsnecuda::FftGridOptions tsnecuda::FftRepulsion<D>::DefaultGrid(int num_points)
+{
+    FftGridOptions grid;
+    grid.box_width = kDefaultBoxWidth[D];
+    grid.min_boxes = 1;
+    int max_boxes = kDefaultMaxBoxes[D];
+    if (const char *v = std::getenv("TSNE_FFT_BOX_WIDTH"))
+        grid.box_width = static_cast<float>(std::atof(v));
+    if (const char *v = std::getenv("TSNE_FFT_MAX_BOXES"))
+        max_boxes = std::atoi(v);
+    size_t free_bytes, total_bytes;
+    GpuErrorCheck(cudaMemGetInfo(&free_bytes, &total_bytes));
+    grid.max_boxes = MaxBoxesFor(free_bytes / 2, num_points);
+    if (max_boxes > 0)
+        grid.max_boxes = std::min(grid.max_boxes, max_boxes);
+    if (grid.max_boxes < 1)
+        throw tsnecuda::Error("Not enough GPU memory for the FFT grid.");
+    if (grid.box_width <= 0.0f)
+        grid.max_boxes = 0;
+    return grid;
+}
+
+template <int D>
+typename tsnecuda::FftRepulsion<D>::GridChoice tsnecuda::FftRepulsion<D>::ChooseGrid(float extent) const
+{
+    if (grid_.box_width <= 0.0f)
+        return {grid_.fixed_boxes, extent / (float)grid_.fixed_boxes};
+    const double wanted = std::isfinite(extent) ? std::ceil(extent / static_cast<double>(grid_.box_width)) : 1.0;
+    const int needed = static_cast<int>(std::min(std::max(wanted, static_cast<double>(std::max(grid_.min_boxes, 1))),
+                                                 static_cast<double>(1 << 24)));
+    int n = LadderCeil(needed);
+    // Keep the current grid while it covers the embedding and isn't much
+    // larger than it needs to be: the kernels' transforms and the cuFFT plans
+    // are then reused.
+    if (n_boxes_ >= needed && 4LL * needed > 3LL * n_boxes_)
+        n = n_boxes_;
+    if (grid_.max_boxes > 0 && n > grid_.max_boxes)
+    {
+        // Too large: wider boxes instead
+        n = LadderFloor(grid_.max_boxes);
+        return {n, extent / (float)n};
+    }
+    return {n, grid_.box_width};
+}
+
+template <int D>
+void tsnecuda::FftRepulsion<D>::Resize(int n_boxes)
+{
+    if (n_boxes == n_boxes_)
+        return;
+    n_boxes_ = n_boxes;
+    const long long n1d = kP * static_cast<long long>(n_boxes), n_fft = 2 * n1d;
+    const long long nodes = LongPow(n1d, D);
+    const long long real = LongPow(n_fft, D);
+    const long long complex_values = LongPow(n_fft, D - 1) * (n_fft / 2 + 1);
+    const long long n_total_boxes = LongPow(n_boxes, D);
+    const long long max_chunks = MaxChunks(n_total_boxes, num_points_);
+    Grow(w_coefficients_, nodes);
+    Grow(y_tilde_, nodes * kOutputs);
+    Grow(fft_input_, real);
+    Grow(fft_output_, kOutputs * real);
+    Grow(fft_density_, complex_values);
+    Grow(fft_kernels_, kOutputs * complex_values);
+    Grow(fft_products_, kOutputs * complex_values);
+    Grow(box_start_, n_total_boxes + 1);
+    Grow(box_chunks_, n_total_boxes + 1);
+    Grow(chunk_start_, n_total_boxes + 1);
+    Grow(chunk_box_, max_chunks);
+    Grow(chunk_begin_, max_chunks);
+    Grow(chunk_sums_, max_chunks * IntPow(kP, D));
+    // Only a corner of the density's FFT input is written each step; the rest
+    // has to be zero.
+    GpuErrorCheck(cudaMemsetAsync(thrust::raw_pointer_cast(fft_input_.data()), 0, real * sizeof(float)));
+}
+
+template <int D>
+typename tsnecuda::FftRepulsion<D>::Plans &tsnecuda::FftRepulsion<D>::PlansFor(int n_boxes)
+{
+    auto found = plans_.find(n_boxes);
+    if (found == plans_.end())
+    {
+        if (static_cast<int>(plans_.size()) >= kMaxCachedPlans[D])
+        {
+            auto oldest = plans_.begin();
+            for (auto it = plans_.begin(); it != plans_.end(); ++it)
+                if (it->second.last_used < oldest->second.last_used)
+                    oldest = it;
+            cufftDestroy(oldest->second.kernel);
+            cufftDestroy(oldest->second.dft);
+            cufftDestroy(oldest->second.idft);
+            plans_.erase(oldest);
+        }
+        const int n_fft = 2 * kP * n_boxes;
+        const int real = static_cast<int>(LongPow(n_fft, D));
+        const int complex_values = static_cast<int>(LongPow(n_fft, D - 1) * (n_fft / 2 + 1));
+        int dims[D];
+        for (int d = 0; d < D; d++)
+            dims[d] = n_fft;
+        Plans plans;
+        size_t work_size;
+        CufftSafeCall(cufftCreate(&plans.kernel));
+        CufftSafeCall(cufftCreate(&plans.dft));
+        CufftSafeCall(cufftCreate(&plans.idft));
+        // The kernels' transforms, the density's, and the convolutions'
+        // inverses
+        CufftSafeCall(cufftMakePlanMany(plans.kernel, D, dims,
+                                        NULL, 1, real,
+                                        NULL, 1, complex_values,
+                                        CUFFT_R2C, kOutputs, &work_size));
+        CufftSafeCall(cufftMakePlanMany(plans.dft, D, dims,
+                                        NULL, 1, real,
+                                        NULL, 1, complex_values,
+                                        CUFFT_R2C, 1, &work_size));
+        CufftSafeCall(cufftMakePlanMany(plans.idft, D, dims,
+                                        NULL, 1, complex_values,
+                                        NULL, 1, real,
+                                        CUFFT_C2R, kOutputs, &work_size));
+        found = plans_.emplace(n_boxes, plans).first;
+    }
+    found->second.last_used = steps_;
+    return found->second;
+}
+
+template <int D>
+void tsnecuda::FftRepulsion<D>::Compute(GpuOptions &gpu_opt, thrust::device_vector<float> &points,
+                                        thrust::device_vector<float> &repulsive_forces, float *z)
+{
+    constexpr int E = kOutputs;
+    const int N = num_points_;
+    steps_++;
+
+    // The grid covers the cube [min, min + n_boxes * box_width]^D.
+    auto minmax = thrust::minmax_element(TSNE_THRUST_ASYNC(allocator_), points.begin(), points.end());
+    const float min_coord = minmax.first[0];
+    const float max_coord = minmax.second[0];
+    const GridChoice choice = ChooseGrid(max_coord - min_coord);
+    Resize(choice.n_boxes);
+    Plans &plans = PlansFor(n_boxes_);
+
+    const int n_boxes = n_boxes_;
+    const float box_width = choice.box_width;
+    const int n1d = kP * n_boxes;
+    const int n_fft = 2 * n1d;
+    const long long n_total_boxes = LongPow(n_boxes, D);
+    const long long nodes = LongPow(n1d, D);
+    const long long fft_size = LongPow(n_fft, D);
+    const long long complex_values = LongPow(n_fft, D - 1) * (n_fft / 2 + 1);
     const int num_threads = gpu_opt.fft_kernel_threads;
-    int num_blocks = (N + num_threads - 1) / num_threads;
 
-    // Compute box indices and the relative position of each point in its box in the interval [0, 1]
-    compute_point_box_idx<<<num_blocks, num_threads>>>(
-        thrust::raw_pointer_cast(point_box_idx_device.data()),
-        thrust::raw_pointer_cast(x_in_box_device.data()),
-        thrust::raw_pointer_cast(y_in_box_device.data()),
-        thrust::raw_pointer_cast(points_device.data()),
-        thrust::raw_pointer_cast(points_device.data() + N),
-        thrust::raw_pointer_cast(box_lower_bounds_device.data()),
-        coord_min,
-        box_width,
-        n_boxes,
-        n_total_boxes,
+    // The kernels' transforms depend only on the grid's size and the nodes'
+    // spacing, which change rarely. fft_output_ is their scratch space.
+    const float h = box_width / (float)kP;
+    if (n_boxes != kernel_boxes_ || h != kernel_h_)
+    {
+        GpuErrorCheck(cudaMemsetAsync(thrust::raw_pointer_cast(fft_output_.data()), 0, E * fft_size * sizeof(float)));
+        compute_kernels_tilde<D><<<NumBlocks(nodes, 256), 256>>>(
+            thrust::raw_pointer_cast(fft_output_.data()), h, n1d, n_fft, nodes, fft_size);
+        TSNE_MAYBE_SYNC();
+        CufftSafeCall(cufftExecR2C(plans.kernel,
+                                   reinterpret_cast<cufftReal *>(thrust::raw_pointer_cast(fft_output_.data())),
+                                   reinterpret_cast<cufftComplex *>(thrust::raw_pointer_cast(fft_kernels_.data()))));
+        kernel_boxes_ = n_boxes;
+        kernel_h_ = h;
+    }
+
+    // Each point's box, and its Lagrange weights in each dimension
+    compute_point_box_idx<D><<<NumBlocks(N, num_threads), num_threads>>>(
+        thrust::raw_pointer_cast(point_box_idx_.data()), thrust::raw_pointer_cast(in_box_.data()),
+        thrust::raw_pointer_cast(points.data()), min_coord, box_width, n_boxes, N);
+    TSNE_MAYBE_SYNC();
+    for (int d = 0; d < D; d++)
+    {
+        interpolate_device<<<NumBlocks(static_cast<long long>(N) * kP, num_threads), num_threads>>>(
+            thrust::raw_pointer_cast(interpolated_.data()) + d * kP * N,
+            thrust::raw_pointer_cast(in_box_.data()) + d * N,
+            thrust::raw_pointer_cast(y_tilde_spacings_.data()),
+            thrust::raw_pointer_cast(denominator_.data()),
+            kP, N);
+        TSNE_MAYBE_SYNC();
+    }
+
+    // Step 1: spread the points to the nodes. Sort them by box; a stable
+    // sort keeps each box's points in index order. box_start_[b] is where box
+    // b's points start, chunk_start_[b] its first chunk of at most
+    // kChunkPoints points, and chunk_start_[n_total_boxes] the number of
+    // chunks.
+    thrust::copy(TSNE_THRUST_ASYNC(allocator_), point_box_idx_.begin(), point_box_idx_.end(), box_keys_.begin());
+    thrust::sequence(TSNE_THRUST_ASYNC(allocator_), points_by_box_.begin(), points_by_box_.end());
+    thrust::stable_sort_by_key(TSNE_THRUST_ASYNC(allocator_), box_keys_.begin(), box_keys_.end(),
+                               points_by_box_.begin());
+    thrust::lower_bound(TSNE_THRUST_ASYNC(allocator_), box_keys_.begin(), box_keys_.end(),
+                        thrust::counting_iterator<int>(0),
+                        thrust::counting_iterator<int>(static_cast<int>(n_total_boxes) + 1),
+                        box_start_.begin());
+    const int box_blocks = static_cast<int>(NumBlocks(n_total_boxes + 1, 256));
+    count_box_chunks<<<box_blocks, 256>>>(
+        thrust::raw_pointer_cast(box_chunks_.data()), thrust::raw_pointer_cast(box_start_.data()),
+        static_cast<int>(n_total_boxes));
+    thrust::exclusive_scan(TSNE_THRUST_ASYNC(allocator_), box_chunks_.begin(),
+                           box_chunks_.begin() + n_total_boxes + 1, chunk_start_.begin());
+    write_chunks<<<box_blocks, 256>>>(
+        thrust::raw_pointer_cast(chunk_box_.data()), thrust::raw_pointer_cast(chunk_begin_.data()),
+        thrust::raw_pointer_cast(box_start_.data()), thrust::raw_pointer_cast(chunk_start_.data()),
+        static_cast<int>(n_total_boxes));
+    TSNE_MAYBE_SYNC();
+    compute_chunk_sums<D><<<MaxChunks(n_total_boxes, N), kBoxBlockSize>>>(
+        thrust::raw_pointer_cast(chunk_sums_.data()),
+        thrust::raw_pointer_cast(chunk_box_.data()),
+        thrust::raw_pointer_cast(chunk_begin_.data()),
+        thrust::raw_pointer_cast(chunk_start_.data()) + n_total_boxes,
+        thrust::raw_pointer_cast(points_by_box_.data()),
+        thrust::raw_pointer_cast(box_start_.data()),
+        thrust::raw_pointer_cast(interpolated_.data()),
         N);
     TSNE_MAYBE_SYNC();
-
-
-    /*
-     * Step 1: Interpolate kernel using Lagrange polynomials and compute the w coefficients
-     */
-    // TODO: We can stream-parallelize these two interpolation functions
-    // Compute the interpolated values at each real point with each Lagrange polynomial in the `x` direction
-    num_blocks = (N * n_interpolation_points + num_threads - 1) / num_threads;
-    interpolate_device<<<num_blocks, num_threads>>>(
-        thrust::raw_pointer_cast(x_interpolated_values_device.data()),
-        thrust::raw_pointer_cast(x_in_box_device.data()),
-        thrust::raw_pointer_cast(y_tilde_spacings_device.data()),
-        thrust::raw_pointer_cast(denominator_device.data()),
-        n_interpolation_points,
-        N);
+    const long long num_values = n_total_boxes * IntPow(kP, D);
+    compute_w_coefficients<D><<<NumBlocks(num_values, 256), 256>>>(
+        thrust::raw_pointer_cast(w_coefficients_.data()),
+        thrust::raw_pointer_cast(chunk_sums_.data()),
+        thrust::raw_pointer_cast(chunk_start_.data()),
+        n_boxes, num_values);
     TSNE_MAYBE_SYNC();
 
-    // Compute the interpolated values at each real point with each Lagrange polynomial in the `y` direction
-    interpolate_device<<<num_blocks, num_threads>>>(
-        thrust::raw_pointer_cast(y_interpolated_values_device.data()),
-        thrust::raw_pointer_cast(y_in_box_device.data()),
-        thrust::raw_pointer_cast(y_tilde_spacings_device.data()),
-        thrust::raw_pointer_cast(denominator_device.data()),
-        n_interpolation_points,
-        N);
+    // Step 2: convolve the density with K and G_1, ..., G_D by FFT
+    copy_to_fft_input<D><<<NumBlocks(nodes, num_threads), num_threads>>>(
+        thrust::raw_pointer_cast(fft_input_.data()),
+        thrust::raw_pointer_cast(w_coefficients_.data()),
+        n1d, n_fft, nodes);
+    TSNE_MAYBE_SYNC();
+    CufftSafeCall(cufftExecR2C(plans.dft,
+                               reinterpret_cast<cufftReal *>(thrust::raw_pointer_cast(fft_input_.data())),
+                               reinterpret_cast<cufftComplex *>(thrust::raw_pointer_cast(fft_density_.data()))));
+    multiply_transforms<<<NumBlocks(E * complex_values, 256), 256>>>(
+        thrust::raw_pointer_cast(fft_products_.data()),
+        thrust::raw_pointer_cast(fft_density_.data()),
+        thrust::raw_pointer_cast(fft_kernels_.data()),
+        complex_values, E * complex_values);
+    TSNE_MAYBE_SYNC();
+    CufftSafeCall(cufftExecC2R(plans.idft,
+                               reinterpret_cast<cufftComplex *>(thrust::raw_pointer_cast(fft_products_.data())),
+                               reinterpret_cast<cufftReal *>(thrust::raw_pointer_cast(fft_output_.data()))));
+    copy_from_fft_output<D><<<NumBlocks(E * nodes, num_threads), num_threads>>>(
+        thrust::raw_pointer_cast(y_tilde_.data()),
+        thrust::raw_pointer_cast(fft_output_.data()),
+        n1d, n_fft, nodes, fft_size, static_cast<float>(fft_size));
     TSNE_MAYBE_SYNC();
 
-    if (strict)
-    {
-        // Sort the points by box. A stable sort keeps the points of each box
-        // in index order, so compute_w_coefficients always adds them in the
-        // same order. box_start_device[b] is where box b's points start.
-        thrust::copy(point_box_idx_device.begin(), point_box_idx_device.end(), box_keys_device.begin());
-        thrust::sequence(points_by_box_device.begin(), points_by_box_device.end());
-        thrust::stable_sort_by_key(box_keys_device.begin(), box_keys_device.end(), points_by_box_device.begin());
-        thrust::lower_bound(box_keys_device.begin(), box_keys_device.end(),
-                            thrust::counting_iterator<int>(0),
-                            thrust::counting_iterator<int>(n_total_boxes + 1),
-                            box_start_device.begin());
-
-        // Every box writes all of its coefficients, so w_coefficients_device
-        // needs no zeroing.
-        compute_w_coefficients<3, 4><<<n_total_boxes, kBoxBlockSize>>>(
-            thrust::raw_pointer_cast(w_coefficients_device.data()),
-            thrust::raw_pointer_cast(points_by_box_device.data()),
-            thrust::raw_pointer_cast(box_start_device.data()),
-            thrust::raw_pointer_cast(chargesQij_device.data()),
-            thrust::raw_pointer_cast(x_interpolated_values_device.data()),
-            thrust::raw_pointer_cast(y_interpolated_values_device.data()),
-            N,
-            n_boxes);
-    }
-    else
-    {
-        // cudaMemsetAsync rather than thrust::fill, which would synchronize.
-        cudaMemsetAsync(thrust::raw_pointer_cast(w_coefficients_device.data()), 0,
-                        w_coefficients_device.size() * sizeof(float));
-        num_blocks = (n_terms * n_interpolation_points * n_interpolation_points * N + num_threads - 1) / num_threads;
-        compute_interpolated_indices<<<num_blocks, num_threads>>>(
-            thrust::raw_pointer_cast(w_coefficients_device.data()),
-            thrust::raw_pointer_cast(point_box_idx_device.data()),
-            thrust::raw_pointer_cast(chargesQij_device.data()),
-            thrust::raw_pointer_cast(x_interpolated_values_device.data()),
-            thrust::raw_pointer_cast(y_interpolated_values_device.data()),
-            N,
-            n_interpolation_points,
-            n_boxes,
-            n_terms);
-    }
+    // Step 3: interpolate Z's sums and the forces back to the points
+    interpolate_outputs<D><<<NumBlocks(static_cast<long long>(E) * N, num_threads), num_threads>>>(
+        thrust::raw_pointer_cast(normalization_.data()),
+        thrust::raw_pointer_cast(repulsive_forces.data()),
+        thrust::raw_pointer_cast(point_box_idx_.data()),
+        thrust::raw_pointer_cast(y_tilde_.data()),
+        thrust::raw_pointer_cast(interpolated_.data()),
+        N, n_boxes);
     TSNE_MAYBE_SYNC();
-
-    /*
-     * Step 2: Compute the values v_{m, n} at the equispaced nodes, multiply the kernel matrix with the coefficients w
-     */
-
-    num_blocks = ((n_terms * n_fft_coeffs_half * n_fft_coeffs_half) + num_threads - 1) / num_threads;
-    copy_to_fft_input<<<num_blocks, num_threads>>>(
-        thrust::raw_pointer_cast(fft_input.data()),
-        thrust::raw_pointer_cast(w_coefficients_device.data()),
-        n_fft_coeffs,
-        n_fft_coeffs_half,
-        n_terms);
-    TSNE_MAYBE_SYNC();
-    // Compute fft values at interpolated nodes
-    cufftExecR2C(plan_dft,
-                 reinterpret_cast<cufftReal *>(thrust::raw_pointer_cast(fft_input.data())),
-                 reinterpret_cast<cufftComplex *>(thrust::raw_pointer_cast(fft_w_coefficients.data())));
-
-    // Take the broadcasted Hadamard product of a complex matrix and a complex vector
-    // TODO: Check timing on this kernel
-    tsnecuda::util::BroadcastMatrixVector(
-        fft_w_coefficients, fft_kernel_tilde_device, n_fft_coeffs * (n_fft_coeffs / 2 + 1), n_terms,
-        thrust::multiplies<thrust::complex<float>>(), 0, thrust::complex<float>(1.0));
-
-    // Invert the computed values at the interpolated nodes
-    cufftExecC2R(plan_idft,
-                 reinterpret_cast<cufftComplex *>(thrust::raw_pointer_cast(fft_w_coefficients.data())),
-                 reinterpret_cast<cufftReal *>(thrust::raw_pointer_cast(fft_output.data())));
-    copy_from_fft_output<<<num_blocks, num_threads>>>(
-        thrust::raw_pointer_cast(y_tilde_values.data()),
-        thrust::raw_pointer_cast(fft_output.data()),
-        n_fft_coeffs,
-        n_fft_coeffs_half,
-        n_terms);
-    TSNE_MAYBE_SYNC();
-
-    /*
-     * Step 3: Compute the potentials \tilde{\phi}
-     */
-    if (strict)
-    {
-        // Every point's potentials are written, so potentialsQij_device needs
-        // no zeroing.
-        num_blocks = (n_terms * N + num_threads - 1) / num_threads;
-        compute_potentials<3, 4><<<num_blocks, num_threads>>>(
-            thrust::raw_pointer_cast(potentialsQij_device.data()),
-            thrust::raw_pointer_cast(point_box_idx_device.data()),
-            thrust::raw_pointer_cast(y_tilde_values.data()),
-            thrust::raw_pointer_cast(x_interpolated_values_device.data()),
-            thrust::raw_pointer_cast(y_interpolated_values_device.data()),
-            N,
-            n_boxes);
-    }
-    else
-    {
-        cudaMemsetAsync(thrust::raw_pointer_cast(potentialsQij_device.data()), 0,
-                        potentialsQij_device.size() * sizeof(float));
-        num_blocks = (n_terms * n_interpolation_points * n_interpolation_points * N + num_threads - 1) / num_threads;
-        compute_potential_indices<<<num_blocks, num_threads>>>(
-            thrust::raw_pointer_cast(potentialsQij_device.data()),
-            thrust::raw_pointer_cast(point_box_idx_device.data()),
-            thrust::raw_pointer_cast(y_tilde_values.data()),
-            thrust::raw_pointer_cast(x_interpolated_values_device.data()),
-            thrust::raw_pointer_cast(y_interpolated_values_device.data()),
-            N,
-            n_interpolation_points,
-            n_boxes,
-            n_terms);
-    }
-    TSNE_MAYBE_SYNC();
+    tsnecuda::util::SumOnDevice(thrust::raw_pointer_cast(normalization_.data()), N, z, sum_partials_);
 }
+
+template class tsnecuda::FftRepulsion<1>;
+template class tsnecuda::FftRepulsion<2>;
+template class tsnecuda::FftRepulsion<3>;

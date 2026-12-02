@@ -2,8 +2,8 @@ cmake_minimum_required (VERSION 3.20)
 project(tsnecuda)
 set (CMAKE_PROJECT_VERSION 4)
 set (CMAKE_PROJECT_VERSION_MAJOR 4)
-set (CMAKE_PROJECT_VERSION_MINOR 2)
-set (CMAKE_PROJECT_VERSION_PATCH 1)
+set (CMAKE_PROJECT_VERSION_MINOR 3)
+set (CMAKE_PROJECT_VERSION_PATCH 0)
 set (CMAKE_PROJECT_VERSION_PATH 0)
 set (CMAKE_SKIP_RULE_DEPENDENCY TRUE)
 set (CMAKE_EXPORT_COMPILE_COMMANDS 1)
@@ -265,10 +265,10 @@ set(SOURCES
     # Kernels
     src/kernels/apply_forces.cu
     src/kernels/attr_forces.cu
-    src/kernels/rep_forces.cu
     src/kernels/perplexity_search.cu
     src/kernels/nbodyfft.cu
     src/kernels/kl_divergence.cu
+    src/kernels/exact_repulsion.cu
 
     # Method files
     src/ext/pymodule_ext.cu

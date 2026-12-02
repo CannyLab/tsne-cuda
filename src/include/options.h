@@ -63,6 +63,7 @@ namespace tsnecuda
         /*NECESSARY*/ float *points = nullptr;
         /*NECESSARY*/ int num_points = 0;
         /*NECESSARY*/ int num_dims = 0;
+        int num_components = 2; // Dimensions of the embedding: 1, 2 or 3
 
         // Algorithm options
         float perplexity = 30.0f;
@@ -85,8 +86,9 @@ namespace tsnecuda
         // Distances
         faiss::MetricType distance_metric = faiss::METRIC_INNER_PRODUCT;
 
-        // Accumulate in a fixed order, so that runs with the same input and
-        // starting layout give the same embedding. Off by default for speed.
+        // No longer has an effect: since 4.3 every run accumulates in a fixed
+        // order, so runs with the same input and starting layout give the
+        // same embedding. Kept for compatibility.
         bool strict = false;
 
         // Apply each one-way neighbor entry to both of its points, as in the
@@ -94,6 +96,12 @@ namespace tsnecuda
         // as a neighbor is pulled, as in 3.0 to 4.2: faster, but clusters can
         // break into islands.
         bool symmetric = true;
+
+        // Precomputed neighbors (#109): with knn_indices set, the neighbor
+        // search is skipped, points holds each point's squared distances to
+        // its num_neighbors nearest neighbors (num_points x num_neighbors, the
+        // first being the point itself at 0), and knn_indices their indices.
+        const int64_t *knn_indices = nullptr;
 
         // Initialization
         TSNE_INIT initialization = TSNE_INIT::GAUSSIAN;
@@ -182,6 +190,8 @@ namespace tsnecuda
             if (this->num_dims == 0)
                 return false;
             if (this->num_snapshots < 2 && this->return_style == RETURN_STYLE::SNAPSHOT)
+                return false;
+            if (this->num_components < 1 || this->num_components > 3)
                 return false;
 
             // Perhaps in the future this will be more exciting

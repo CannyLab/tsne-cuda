@@ -1,7 +1,9 @@
-/* Symbols the pip wheel's libtsnecuda.so exports: only the entry point that
-   tsnecuda/TSNE.py calls. Everything else, including the inline FAISS and
-   Thrust code compiled into the library, stays private. */
+/* Symbols the pip wheel's libtsnecuda.so exports: only the entry points that
+   tsnecuda/TSNE.py calls (pymodule_tsne, and pymodule_repulsion and
+   pymodule_knn for its tests), and any added later under the same prefix.
+   Everything else, including the inline FAISS and Thrust code compiled into
+   the library, stays private. */
 {
-  global: pymodule_tsne;
+  global: pymodule_*;
   local: *;
 };

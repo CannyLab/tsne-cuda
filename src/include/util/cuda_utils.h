@@ -35,6 +35,8 @@
 #define CUDA_UTILITIES_CUH
 
 #include <cstdlib>
+#include <map>
+#include <thrust/execution_policy.h>
 #include <stdexcept>
 #include <string>
 #include "common.h"
@@ -78,6 +80,82 @@ inline bool KernelSyncEnabled()
     return enabled;
 #endif
 }
+
+// Shuffle down within groups of width lanes (a power of 2 up to 32), for
+// both CUDA and HIP. All lanes of the warp must take part.
+#if defined(__HIP_PLATFORM_AMD__)
+#define TSNE_SHFL_DOWN(value, delta, width) __shfl_down((value), (delta), (width))
+#else
+#define TSNE_SHFL_DOWN(value, delta, width) __shfl_down_sync(0xffffffffu, (value), (delta), (width))
+#endif
+
+namespace tsnecuda
+{
+namespace util
+{
+
+// Thrust's temporary memory (for sorts and scans) from a cache instead of
+// cudaMalloc and cudaFree, which waits for the GPU: with this and
+// TSNE_THRUST_ASYNC, Thrust calls queue behind each other instead of
+// stopping the host at every step. Blocks are kept until the cache goes.
+class ThrustCachingAllocator
+{
+public:
+    typedef char value_type;
+
+    ThrustCachingAllocator() = default;
+    ThrustCachingAllocator(const ThrustCachingAllocator &) = delete;
+    ThrustCachingAllocator &operator=(const ThrustCachingAllocator &) = delete;
+    ~ThrustCachingAllocator()
+    {
+        for (auto &block : free_)
+            cudaFree(block.second);
+        for (auto &block : allocated_)
+            cudaFree(block.first);
+    }
+
+    char *allocate(std::ptrdiff_t size)
+    {
+        auto found = free_.lower_bound(size);
+        char *block;
+        if (found != free_.end())
+        {
+            size = found->first;
+            block = found->second;
+            free_.erase(found);
+        }
+        else
+        {
+            void *memory = nullptr;
+            GpuErrorCheck(cudaMalloc(&memory, size));
+            block = static_cast<char *>(memory);
+        }
+        allocated_[block] = size;
+        return block;
+    }
+
+    void deallocate(char *block, size_t)
+    {
+        auto found = allocated_.find(block);
+        free_.emplace(found->second, block);
+        allocated_.erase(found);
+    }
+
+private:
+    std::multimap<std::ptrdiff_t, char *> free_;
+    std::map<char *, std::ptrdiff_t> allocated_;
+};
+
+} // namespace util
+} // namespace tsnecuda
+
+// An execution policy for Thrust calls that don't return a value to the host:
+// no synchronization after the call, and temporary memory from alloc.
+#if defined(__HIP_PLATFORM_AMD__)
+#define TSNE_THRUST_ASYNC(alloc) thrust::hip::par(alloc)
+#else
+#define TSNE_THRUST_ASYNC(alloc) thrust::cuda::par_nosync(alloc)
+#endif
 
 #define TSNE_MAYBE_SYNC()                            \
     do {                                            \
