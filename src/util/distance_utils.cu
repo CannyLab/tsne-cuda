@@ -11,8 +11,6 @@
 #include <algorithm>
 #include <thrust/count.h>
 #include <thrust/iterator/counting_iterator.h>
-#include <cstring>
-#include <iostream>
 #include <cfloat>
 #include <vector>
 #include <chrono>
